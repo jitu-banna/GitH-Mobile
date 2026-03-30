@@ -15,6 +15,7 @@ import { deleteRepo, fetchBranches } from "@/actions/github";
 import { useEditStore } from "@/store/useEditStore";
 import DangerConfirmModal from "./DangerConfirmModal";
 import RepoInfoModal from "./RepoInfoModal";
+import DownloadOptionsModal from "./DownloadOptionsModal";
 
 const languageColors: Record<string, string> = {
   JavaScript: "#f1e05a",
@@ -46,6 +47,7 @@ export default function RepoCard({ repo }: { repo: any }) {
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isInfoModalOpen, setIsInfoModalOpen] = useState(false);
+  const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
 
   const defaultBranch = repo.default_branch || "main";
   const [selectedBranch, setSelectedBranch] = useState(defaultBranch);
@@ -80,14 +82,9 @@ export default function RepoCard({ repo }: { repo: any }) {
     }
   };
 
-  const handleDownload = () => {
-    const url = `${repo.html_url}/archive/refs/heads/${selectedBranch}.zip`;
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${repo.name}-${selectedBranch}.zip`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  // Download button now opens the modal with 2 options
+  const handleDownloadClick = () => {
+    setIsDownloadModalOpen(true);
   };
 
   const isPrivate = repo.private;
@@ -178,9 +175,9 @@ export default function RepoCard({ repo }: { repo: any }) {
             </button>
 
             <button
-              onClick={handleDownload}
+              onClick={handleDownloadClick}
               className="w-8 h-8 flex items-center justify-center rounded-full bg-[#34C759]/15 text-[#34C759] transition-all duration-150 active:bg-[#34C759] active:text-white"
-              title="Download ZIP"
+              title="Download Repository"
             >
               <Download className="w-4 h-4" strokeWidth={2.4} />
             </button>
@@ -201,6 +198,17 @@ export default function RepoCard({ repo }: { repo: any }) {
         isOpen={isInfoModalOpen}
         repo={repo}
         onClose={() => setIsInfoModalOpen(false)}
+      />
+
+      {/* Download Options Modal — 2 choices: Standard ZIP or 10 Text Files */}
+      <DownloadOptionsModal
+        isOpen={isDownloadModalOpen}
+        onClose={() => setIsDownloadModalOpen(false)}
+        owner={repo.owner.login}
+        repo={repo.name}
+        branch={selectedBranch}
+        repoName={repo.name}
+        repoSizeKB={repo.size}
       />
 
       {/* Delete Confirm */}

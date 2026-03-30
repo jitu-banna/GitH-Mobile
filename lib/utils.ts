@@ -35,7 +35,6 @@ export function encodeBase64(text: string) {
 }
 
 // Sort tree keys: folders first, then files, alphabetical within each group.
-// Used by both the visual tree (EditModal) and text tree (generateTreeText).
 export function sortTreeKeys(node: any): string[] {
   return Object.keys(node)
     .filter((k) => k !== "_info")
@@ -91,4 +90,16 @@ export function fileToBase64(file: File): Promise<string> {
     };
     reader.onerror = (error) => reject(error);
   });
+}
+
+// Trigger a browser download for a Blob
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }

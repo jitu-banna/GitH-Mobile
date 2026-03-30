@@ -81,7 +81,13 @@ export default function RepoCard({ repo }: { repo: any }) {
   };
 
   const handleDownload = () => {
-    window.open(`${repo.html_url}/archive/refs/heads/${selectedBranch}.zip`);
+    const url = `${repo.html_url}/archive/refs/heads/${selectedBranch}.zip`;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${repo.name}-${selectedBranch}.zip`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
   const isPrivate = repo.private;

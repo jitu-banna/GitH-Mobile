@@ -3,8 +3,10 @@
 import { cookies } from "next/headers";
 import JSZip from "jszip";
 
-// Text file extensions — same list as the original ZIP Selector tool
-const ALLOWED_EXTENSIONS = new Set([
+// Text file extensions — same list as the original ZIP Selector tool.
+// Using a plain array (not Set) so `for...of` works with Next.js's default
+// es5 target without needing --downlevelIteration in tsconfig.
+const ALLOWED_EXTENSIONS: readonly string[] = [
   ".txt", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css", ".scss", ".sass",
   ".json", ".xml", ".yaml", ".yml", ".md", ".py", ".rb", ".php", ".java", ".c",
   ".cpp", ".h", ".cs", ".go", ".rs", ".swift", ".kt", ".sql", ".sh", ".bash",
@@ -15,7 +17,7 @@ const ALLOWED_EXTENSIONS = new Set([
   ".mjs", ".cjs", ".jsconfig", ".tsconfig", ".postcssrc", ".tailwindrc",
   ".yarnrc", ".npmrc", ".eslintignore", ".prettierignore",
   ".editorconfig", ".browserslistrc",
-]);
+];
 
 function isTextFile(filename: string): boolean {
   const lower = filename.toLowerCase();

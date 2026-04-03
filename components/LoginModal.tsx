@@ -49,7 +49,7 @@ export default function LoginModal({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.25 }}
           onClick={onClose}
-          className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-sm px-0 sm:px-4"
+          className="fixed inset-0 z-[10050] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-sm px-0 sm:px-4"
         >
           <motion.div
             initial={{ y: "100%", opacity: 0, scale: 0.98 }}

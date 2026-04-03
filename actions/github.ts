@@ -1,82 +1,17 @@
 "use server";
 
-import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
-
-// --- EXISTING FUNCTIONS ---
-
-export async function saveToken(formData: FormData) {
-  const token = formData.get("token") as string;
-  if (!token) return { error: "Token is required" };
-
-  const response = await fetch("https://api.github.com/user", {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-  });
-
-  if (!response.ok) return { error: "Invalid PAT. Please check permissions." };
-
-  cookies().set("github_pat", token, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-    maxAge: 60 * 60 * 24 * 30,
-  });
-
-  redirect("/dashboard");
-}
-
-export async function logoutUser() {
-  cookies().delete("github_pat");
-  redirect("/");
-}
-
-export async function getRepos() {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) redirect("/");
-
-  const response = await fetch(
-    "https://api.github.com/user/repos?sort=updated&per_page=100",
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github.v3+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-      next: { revalidate: 0 },
-    }
-  );
-
-  if (!response.ok) {
-    if (response.status === 401) {
-      cookies().delete("github_pat");
-      redirect("/");
-    }
-    throw new Error("Failed to fetch");
-  }
-  return response.json();
-}
-
-export async function deleteRepo(owner: string, repo: string) {
-  const token = cookies().get("github_pat")?.value;
-  const response = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
-    method: "DELETE",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-  });
-
-  if (!response.ok) throw new Error("Failed to delete repository");
-  revalidatePath("/dashboard");
-  return { success: true };
-}
-
-// --- NEW ADVANCED GIT API FUNCTIONS ---
+import {
+  getActiveSession,
+  getActiveAccountMeta,
+  readAccounts,
+  addOrUpdateAccount,
+  setActiveAccount,
+  removeAccountById,
+  clearAllAuth,
+  markAccountForReauth,
+} from "@/lib/auth";
 
 const getHeaders = (token: string) => ({
   Authorization: `Bearer ${token}`,
@@ -84,13 +19,121 @@ const getHeaders = (token: string) => ({
   "X-GitHub-Api-Version": "2022-11-28",
 });
 
+// ---------------------------------------------------------------------------
+// Legacy auth entrypoints
+// ---------------------------------------------------------------------------
+
+/** First-time login from landing page. Adds account + switches + redirects. */
+export async function saveToken(formData: FormData) {
+  const token = formData.get("token") as string;
+  if (!token) return { error: "Token is required" };
+
+  const trimmed = token.trim();
+  const response = await fetch("https://api.github.com/user", {
+    headers: {
+      Authorization: `Bearer ${trimmed}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    cache: "no-store",
+  });
+
+  if (!response.ok) return { error: "Invalid PAT. Please check permissions." };
+
+  const user = await response.json();
+
+  const account = addOrUpdateAccount(
+    {
+      login: user.login,
+      githubId: user.id,
+      name: user.name ?? null,
+      avatarUrl: user.avatar_url,
+    },
+    trimmed
+  );
+  setActiveAccount(account.id);
+
+  redirect("/dashboard");
+}
+
+/** Sign out the currently active account (other accounts remain). */
+export async function logoutUser() {
+  const active = getActiveAccountMeta();
+  if (active) {
+    removeAccountById(active.id);
+  } else {
+    clearAllAuth();
+  }
+  redirect("/");
+}
+
+// ---------------------------------------------------------------------------
+// Repositories
+// ---------------------------------------------------------------------------
+
+export async function getRepos() {
+  const accounts = readAccounts();
+  if (accounts.length === 0) redirect("/");
+
+  const session = getActiveSession();
+  // Needs reauth — banner will render, return empty list
+  if (!session) return [];
+
+  const response = await fetch(
+    "https://api.github.com/user/repos?sort=updated&per_page=100",
+    {
+      headers: getHeaders(session.token),
+      next: { revalidate: 0 },
+    }
+  );
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      markAccountForReauth(session.account.id);
+      return [];
+    }
+    throw new Error("Failed to fetch");
+  }
+  return response.json();
+}
+
+export async function deleteRepo(owner: string, repo: string) {
+  const session = getActiveSession();
+  if (!session) throw new Error("Session expired. Please re-authenticate.");
+
+  const response = await fetch(
+    `https://api.github.com/repos/${owner}/${repo}`,
+    {
+      method: "DELETE",
+      headers: getHeaders(session.token),
+    }
+  );
+
+  if (response.status === 401) {
+    markAccountForReauth(session.account.id);
+    throw new Error("Session expired. Please re-authenticate.");
+  }
+  if (!response.ok) throw new Error("Failed to delete repository");
+
+  revalidatePath("/dashboard");
+  return { success: true };
+}
+
+// ---------------------------------------------------------------------------
+// Git API
+// ---------------------------------------------------------------------------
+
 export async function fetchBranches(owner: string, repo: string) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) throw new Error("No token");
+  const session = getActiveSession();
+  if (!session) throw new Error("No active session");
+
   const res = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/branches`,
-    { headers: getHeaders(token) }
+    { headers: getHeaders(session.token) }
   );
+  if (res.status === 401) {
+    markAccountForReauth(session.account.id);
+    throw new Error("Session expired. Please re-authenticate.");
+  }
   if (!res.ok) throw new Error("Failed to fetch branches");
   return res.json();
 }
@@ -100,12 +143,17 @@ export async function getRepoTree(
   repo: string,
   branch: string = "main"
 ) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) throw new Error("No token");
+  const session = getActiveSession();
+  if (!session) throw new Error("No active session");
+
   const res = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?recursive=1`,
-    { headers: getHeaders(token) }
+    { headers: getHeaders(session.token) }
   );
+  if (res.status === 401) {
+    markAccountForReauth(session.account.id);
+    throw new Error("Session expired. Please re-authenticate.");
+  }
   if (!res.ok) throw new Error("Failed to fetch tree");
   const data = await res.json();
   return data.tree;
@@ -117,12 +165,17 @@ export async function getFileContent(
   path: string,
   branch: string = "main"
 ) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) throw new Error("No token");
+  const session = getActiveSession();
+  if (!session) throw new Error("No active session");
+
   const res = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=${branch}`,
-    { headers: getHeaders(token) }
+    { headers: getHeaders(session.token) }
   );
+  if (res.status === 401) {
+    markAccountForReauth(session.account.id);
+    throw new Error("Session expired. Please re-authenticate.");
+  }
   if (!res.ok) throw new Error("Failed to fetch file content");
   return res.json();
 }
@@ -132,36 +185,40 @@ export async function fetchCommitHistory(
   repo: string,
   branch: string = "main"
 ) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) throw new Error("No token");
+  const session = getActiveSession();
+  if (!session) throw new Error("No active session");
+
   const res = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/commits?sha=${branch}&per_page=15`,
-    { headers: getHeaders(token) }
+    { headers: getHeaders(session.token) }
   );
+  if (res.status === 401) {
+    markAccountForReauth(session.account.id);
+    throw new Error("Session expired. Please re-authenticate.");
+  }
   if (!res.ok) throw new Error("Failed to fetch history");
   return res.json();
 }
 
-// --- NEW: Update repository metadata (name, description, visibility) ---
 export async function updateRepo(
   owner: string,
   repo: string,
-  data: {
-    name?: string;
-    description?: string;
-    private?: boolean;
-  }
+  data: { name?: string; description?: string; private?: boolean }
 ) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) return { error: "No token" };
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
 
   try {
     const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
       method: "PATCH",
-      headers: getHeaders(token),
+      headers: getHeaders(session.token),
       body: JSON.stringify(data),
     });
 
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { error: "Session expired. Please re-authenticate." };
+    }
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.message || "Failed to update repository");
@@ -175,7 +232,10 @@ export async function updateRepo(
   }
 }
 
-// Internal helper functions for Multi-file Commit
+// ---------------------------------------------------------------------------
+// Multi-file commit
+// ---------------------------------------------------------------------------
+
 async function createBlob(
   token: string,
   owner: string,
@@ -195,21 +255,25 @@ async function createBlob(
   return data.sha;
 }
 
-// Main function to commit multiple files
 export async function commitMultipleFiles(
   owner: string,
   repo: string,
   branch: string,
   files: any[]
 ) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) throw new Error("No token");
+  const session = getActiveSession();
+  if (!session) throw new Error("No active session");
+  const token = session.token;
 
   try {
     let res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${branch}`,
       { headers: getHeaders(token) }
     );
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      throw new Error("Session expired. Please re-authenticate.");
+    }
     if (!res.ok) throw new Error("Failed to get branch ref");
     const refData = await res.json();
     const latestCommitSha = refData.object.sha;
@@ -237,17 +301,21 @@ export async function commitMultipleFiles(
       })
     );
 
-    res = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees`, {
-      method: "POST",
-      headers: getHeaders(token),
-      body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems }),
-    });
+    res = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/git/trees`,
+      {
+        method: "POST",
+        headers: getHeaders(token),
+        body: JSON.stringify({ base_tree: baseTreeSha, tree: treeItems }),
+      }
+    );
     if (!res.ok) throw new Error("Failed to create tree");
     const newTreeData = await res.json();
 
     const message = files.some((f) => f.isDelete)
       ? "Updates & Deletions via Repo Manager 🚀"
       : "Update via Repo Manager 🚀";
+
     res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/git/commits`,
       {
@@ -286,14 +354,19 @@ export async function rollbackToCommit(
   branch: string,
   targetCommitSha: string
 ) {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) throw new Error("No token");
+  const session = getActiveSession();
+  if (!session) throw new Error("No active session");
+  const token = session.token;
 
   try {
     let res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${branch}`,
       { headers: getHeaders(token) }
     );
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      throw new Error("Session expired. Please re-authenticate.");
+    }
     if (!res.ok) throw new Error("Failed to get branch ref");
     const refData = await res.json();
     const latestBranchCommitSha = refData.object.sha;

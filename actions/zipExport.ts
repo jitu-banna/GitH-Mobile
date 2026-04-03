@@ -1,11 +1,8 @@
 "use server";
 
-import { cookies } from "next/headers";
 import JSZip from "jszip";
+import { getActiveSession, markAccountForReauth } from "@/lib/auth";
 
-// Text file extensions — same list as the original ZIP Selector tool.
-// Using a plain array (not Set) so `for...of` works with Next.js's default
-// es5 target without needing --downlevelIteration in tsconfig.
 const ALLOWED_EXTENSIONS: readonly string[] = [
   ".txt", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css", ".scss", ".sass",
   ".json", ".xml", ".yaml", ".yml", ".md", ".py", ".rb", ".php", ".java", ".c",
@@ -37,20 +34,21 @@ export type ExportSuccess = {
 
 export type ExportError = { success: false; error: string };
 
-/**
- * Downloads the repo as a single ZIP from GitHub (server-side, no CORS),
- * extracts only text files, returns them as [{ path, content }].
- */
 export async function fetchRepoTextFiles(
   owner: string,
   repo: string,
   branch: string = "main"
 ): Promise<ExportSuccess | ExportError> {
-  const token = cookies().get("github_pat")?.value;
-  if (!token) return { success: false, error: "Not authenticated. Please sign in again." };
+  const session = getActiveSession();
+  if (!session) {
+    return {
+      success: false,
+      error: "Not authenticated. Please sign in again.",
+    };
+  }
+  const token = session.token;
 
   try {
-    // Step 1: Ask GitHub API for the zipball (it 302s to codeload.github.com)
     const apiRes = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(branch)}`,
       {
@@ -64,11 +62,18 @@ export async function fetchRepoTextFiles(
       }
     );
 
+    if (apiRes.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { success: false, error: "Session expired. Please re-authenticate." };
+    }
+
     let zipBuffer: ArrayBuffer;
 
     if ([301, 302, 303, 307, 308].includes(apiRes.status)) {
       const location = apiRes.headers.get("location");
-      if (!location) return { success: false, error: "GitHub did not return a download URL." };
+      if (!location) {
+        return { success: false, error: "GitHub did not return a download URL." };
+      }
 
       const zipRes = await fetch(location, {
         headers: { Authorization: `Bearer ${token}` },
@@ -82,7 +87,6 @@ export async function fetchRepoTextFiles(
       }
       zipBuffer = await zipRes.arrayBuffer();
     } else if (apiRes.ok) {
-      // Some fetch impls follow redirect even with "manual" — body IS the zip
       zipBuffer = await apiRes.arrayBuffer();
     } else {
       const errData = await apiRes.json().catch(() => ({}));
@@ -94,7 +98,6 @@ export async function fetchRepoTextFiles(
       };
     }
 
-    // Step 2: Parse ZIP in memory
     const zip = await JSZip.loadAsync(zipBuffer);
     const allPaths = Object.keys(zip.files).filter((p) => !zip.files[p].dir);
 
@@ -102,7 +105,6 @@ export async function fetchRepoTextFiles(
       return { success: false, error: "Repository appears to be empty." };
     }
 
-    // Step 3: Detect + strip the wrapper folder GitHub adds (owner-repo-sha/)
     const topLevelDirs = new Set<string>();
     for (const p of allPaths) {
       const firstSlash = p.indexOf("/");
@@ -111,7 +113,6 @@ export async function fetchRepoTextFiles(
     const commonPrefix =
       topLevelDirs.size === 1 ? Array.from(topLevelDirs)[0] + "/" : "";
 
-    // Step 4: Extract text files
     const files: ExportTextFile[] = [];
     let skipped = 0;
 
@@ -154,6 +155,9 @@ export async function fetchRepoTextFiles(
     };
   } catch (err: any) {
     console.error("[zipExport] Error:", err);
-    return { success: false, error: err?.message || "Failed to export repository." };
+    return {
+      success: false,
+      error: err?.message || "Failed to export repository.",
+    };
   }
 }

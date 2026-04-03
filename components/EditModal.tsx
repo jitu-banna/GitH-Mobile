@@ -41,6 +41,8 @@ export default function EditModal() {
     clearQueue,
     isEditMode,
     toggleEditMode,
+    isCommitting,
+    setCommitting,
   } = useEditStore();
 
   const [treeData, setTreeData] = useState<any>(null);
@@ -48,7 +50,6 @@ export default function EditModal() {
 
   const [view, setView] = useState<"tree" | "history">("tree");
   const [loading, setLoading] = useState(false);
-  const [committing, setCommitting] = useState(false);
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [isFileUploadModalOpen, setIsFileUploadModalOpen] = useState(false);
   const [isTerminalOpen, setIsTerminalOpen] = useState(false);
@@ -222,14 +223,11 @@ export default function EditModal() {
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-[880px] bg-[#F2F2F7] rounded-t-[20px] sm:rounded-[20px] overflow-hidden shadow-2xl flex flex-col h-[92vh] sm:h-auto sm:max-h-[88vh]"
           >
-            {/* Grabber */}
             <div className="sm:hidden flex justify-center pt-2 pb-1 shrink-0">
               <div className="w-9 h-[5px] rounded-full bg-black/20" />
             </div>
 
-            {/* Header */}
             <div className="sticky top-0 z-10 bg-[#F2F2F7] border-b border-[#C6C6C8]/40 shrink-0">
-              {/* Title Row */}
               <div className="flex items-center justify-between gap-3 px-4 pt-2 pb-3">
                 <div className="min-w-0 flex-1">
                   <h3 className="text-[16px] font-semibold text-black truncate leading-tight">
@@ -248,9 +246,7 @@ export default function EditModal() {
                 </button>
               </div>
 
-              {/* Tools Row */}
               <div className="flex items-center gap-1.5 px-4 pb-3 overflow-x-auto no-scrollbar">
-                {/* History / Back to Tree */}
                 {view === "history" ? (
                   <button
                     onClick={() => setView("tree")}
@@ -271,7 +267,6 @@ export default function EditModal() {
 
                 <div className="w-px h-4 bg-[#C6C6C8]/60 mx-0.5 shrink-0" />
 
-                {/* Bulk Actions */}
                 <button
                   onClick={() => setIsBulkModalOpen(true)}
                   className="h-8 px-3 flex items-center gap-1.5 rounded-lg bg-[#AF52DE] active:bg-[#8E42B3] text-white transition-colors text-[12px] font-semibold shrink-0"
@@ -280,7 +275,6 @@ export default function EditModal() {
                   <span>Bulk Actions</span>
                 </button>
 
-                {/* Copy Structure */}
                 <button
                   onClick={handleCopyStructure}
                   className={`h-8 px-3 flex items-center gap-1.5 rounded-lg transition-colors text-[12px] font-semibold shrink-0 ${
@@ -297,7 +291,6 @@ export default function EditModal() {
                   <span>{copiedStructure ? "Copied!" : "Copy Structure"}</span>
                 </button>
 
-                {/* Upload */}
                 <button
                   onClick={() => setIsFileUploadModalOpen(true)}
                   className="h-8 px-3 flex items-center gap-1.5 rounded-lg bg-white border border-[#C6C6C8]/60 text-black active:bg-[#E5E5EA] transition-colors text-[12px] font-semibold shrink-0"
@@ -306,7 +299,6 @@ export default function EditModal() {
                   <span>Upload</span>
                 </button>
 
-                {/* Terminal */}
                 <button
                   onClick={() => setIsTerminalOpen(true)}
                   className="h-8 px-3 flex items-center gap-1.5 rounded-lg bg-[#1C1C1E] active:bg-black text-[#34C759] transition-colors text-[12px] font-semibold shrink-0"
@@ -315,7 +307,6 @@ export default function EditModal() {
                   <span>Terminal</span>
                 </button>
 
-                {/* Edit Mode Toggle */}
                 {view === "tree" && (
                   <button
                     onClick={toggleEditMode}
@@ -333,7 +324,6 @@ export default function EditModal() {
               </div>
             </div>
 
-            {/* Body */}
             <div className="flex-1 overflow-y-auto px-3 py-3 custom-scrollbar">
               {loading ? (
                 <div className="flex items-center justify-center py-16 gap-2">
@@ -440,7 +430,6 @@ export default function EditModal() {
               )}
             </div>
 
-            {/* Queue */}
             {view === "tree" && (
               <div className="bg-[#F2F2F7] border-t border-[#C6C6C8]/40 px-3 pt-3 pb-3 shrink-0">
                 <div className="flex items-center justify-between mb-2 px-1">
@@ -492,10 +481,10 @@ export default function EditModal() {
                 <div className="flex items-center gap-2">
                   <button
                     onClick={handleCommit}
-                    disabled={committing || queue.length === 0}
+                    disabled={isCommitting || queue.length === 0}
                     className="flex-1 py-3 bg-[#007AFF] active:bg-[#0062CC] text-white text-[15px] font-semibold rounded-2xl transition-colors disabled:opacity-40 flex items-center justify-center gap-2"
                   >
-                    {committing && (
+                    {isCommitting && (
                       <svg
                         className="w-4 h-4 animate-spin"
                         viewBox="0 0 24 24"
@@ -517,11 +506,11 @@ export default function EditModal() {
                         />
                       </svg>
                     )}
-                    {committing ? "Committing…" : "Commit"}
+                    {isCommitting ? "Committing…" : "Commit"}
                   </button>
                   <button
                     onClick={clearQueue}
-                    disabled={queue.length === 0}
+                    disabled={queue.length === 0 || isCommitting}
                     className="px-5 py-3 bg-transparent text-[#007AFF] text-[15px] font-semibold rounded-2xl active:bg-black/5 transition-colors disabled:opacity-40"
                   >
                     Clear
@@ -533,7 +522,6 @@ export default function EditModal() {
         </motion.div>
       )}
 
-      {/* External Modals */}
       {isOpen && (
         <>
           <CodeEditorModal />

@@ -3,12 +3,43 @@
 import { motion, AnimatePresence } from "framer-motion";
 import TokenForm from "./TokenForm";
 
+type Mode = "first-time" | "add" | "reauth";
+
 interface LoginModalProps {
   isOpen: boolean;
   onClose: () => void;
+  mode?: Mode;
+  accountId?: string;
+  accountLogin?: string;
+  onSuccess?: () => void;
 }
 
-export default function LoginModal({ isOpen, onClose }: LoginModalProps) {
+const TITLES: Record<Mode, { title: string; subtitle: string }> = {
+  "first-time": { title: "GitH Mobile", subtitle: "Sign in to continue" },
+  add: {
+    title: "Add Account",
+    subtitle: "Sign in with another GitHub account",
+  },
+  reauth: {
+    title: "Re-authenticate",
+    subtitle: "Your session expired. Sign in again to continue.",
+  },
+};
+
+export default function LoginModal({
+  isOpen,
+  onClose,
+  mode = "first-time",
+  accountId,
+  accountLogin,
+  onSuccess,
+}: LoginModalProps) {
+  const copy = TITLES[mode];
+  const subtitle =
+    mode === "reauth" && accountLogin
+      ? `@${accountLogin} session expired. Sign in again to continue.`
+      : copy.subtitle;
+
   return (
     <AnimatePresence>
       {isOpen && (
@@ -28,22 +59,24 @@ export default function LoginModal({ isOpen, onClose }: LoginModalProps) {
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-[380px] bg-[#F2F2F7] rounded-t-[20px] sm:rounded-[20px] overflow-hidden shadow-2xl"
           >
-            {/* Grabber (mobile) */}
             <div className="flex justify-center pt-2 pb-1 sm:hidden">
               <div className="w-9 h-[5px] rounded-full bg-black/20" />
             </div>
 
-            {/* Content */}
             <div className="px-5 pt-3 pb-6 sm:pt-5 sm:pb-6">
               <h2 className="text-[24px] font-semibold text-black tracking-tight leading-tight">
-                GitH Mobile
+                {copy.title}
               </h2>
               <p className="text-[13px] text-[#8E8E93] mt-1 leading-snug">
-                Sign in to continue
+                {subtitle}
               </p>
 
               <div className="mt-5">
-                <TokenForm />
+                <TokenForm
+                  mode={mode}
+                  accountId={accountId}
+                  onSuccess={onSuccess}
+                />
               </div>
 
               <p className="text-[12px] text-[#8E8E93] text-center leading-snug mt-4">

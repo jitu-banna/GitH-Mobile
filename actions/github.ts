@@ -70,6 +70,10 @@ export async function logoutUser() {
 // Repositories
 // ---------------------------------------------------------------------------
 
+const REPOS_BASE_URL =
+  "https://api.github.com/user/repos?sort=updated&per_page=100";
+const REPOS_MAX = 200;
+
 export async function getRepos() {
   const accounts = readAccounts();
   if (accounts.length === 0) redirect("/");
@@ -78,22 +82,78 @@ export async function getRepos() {
   // Needs reauth — banner will render, return empty list
   if (!session) return [];
 
-  const response = await fetch(
-    "https://api.github.com/user/repos?sort=updated&per_page=100",
-    {
+  // GitHub caps per_page at 100, so fetch 2 pages in parallel to reach 200.
+  const fetchPage = (page: number) =>
+    fetch(`${REPOS_BASE_URL}&page=${page}`, {
       headers: getHeaders(session.token),
       next: { revalidate: 0 },
-    }
-  );
+    });
 
-  if (!response.ok) {
-    if (response.status === 401) {
-      markAccountForReauth(session.account.id);
-      return [];
-    }
+  const [page1Res, page2Res] = await Promise.all([
+    fetchPage(1),
+    fetchPage(2),
+  ]);
+
+  // 401 on any page → mark reauth, stop
+  if (page1Res.status === 401 || page2Res.status === 401) {
+    markAccountForReauth(session.account.id);
+    return [];
+  }
+
+  if (!page1Res.ok) {
     throw new Error("Failed to fetch");
   }
-  return response.json();
+
+  const page1 = await page1Res.json();
+
+  // Page 2 optional — if it fails, just return what we got from page 1
+  if (!page2Res.ok) {
+    return Array.isArray(page1) ? page1.slice(0, REPOS_MAX) : [];
+  }
+
+  const page2 = await page2Res.json();
+
+  const combined = [
+    ...(Array.isArray(page1) ? page1 : []),
+    ...(Array.isArray(page2) ? page2 : []),
+  ];
+
+  return combined.slice(0, REPOS_MAX);
+}
+
+export async function searchGitHubRepos(query: string) {
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
+
+  try {
+    const encodedQuery = encodeURIComponent(`user:${session.account.login} ${query}`);
+    const res = await fetch(
+      `https://api.github.com/search/repositories?q=${encodedQuery}&per_page=100`,
+      {
+        headers: getHeaders(session.token),
+        cache: "no-store",
+      }
+    );
+
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { error: "Session expired. Please re-authenticate." };
+    }
+
+    if (res.status === 403) {
+      return { error: "Rate limit exceeded. Please try again later." };
+    }
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.message || "Failed to search repositories");
+    }
+
+    const data = await res.json();
+    return { success: true, repos: data.items || [] };
+  } catch (error: any) {
+    return { error: error.message || "Search failed" };
+  }
 }
 
 export async function deleteRepo(owner: string, repo: string) {

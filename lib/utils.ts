@@ -103,3 +103,56 @@ export function downloadBlob(blob: Blob, filename: string) {
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+
+// ---------------------------------------------------------------------------
+// Repository search — filters by name/description/language with AND logic
+// across multi-word queries, then ranks by relevance.
+// ---------------------------------------------------------------------------
+
+/**
+ * Rank tiers (lower = better):
+ *   0 — exact name match
+ *   1 — name starts with full query
+ *   2 — name contains full query (or all query words)
+ *   3 — description matches all query words
+ *   4 — language matches all query words
+ *   5 — fallback (still matched somewhere but not in a strong tier)
+ *
+ * Within the same rank, results are sorted alphabetically by name.
+ */
+export function filterAndRankRepos(repos: any[], query: string): any[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return repos;
+
+  const words = q.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return repos;
+
+  const matched = repos.filter((repo) => {
+    const name = String(repo?.name ?? "").toLowerCase();
+    const desc = String(repo?.description ?? "").toLowerCase();
+    const lang = String(repo?.language ?? "").toLowerCase();
+    const haystack = `${name} ${desc} ${lang}`;
+    return words.every((w) => haystack.includes(w));
+  });
+
+  const rankOf = (repo: any): number => {
+    const name = String(repo?.name ?? "").toLowerCase();
+    const desc = String(repo?.description ?? "").toLowerCase();
+    const lang = String(repo?.language ?? "").toLowerCase();
+
+    if (name === q) return 0;
+    if (name.startsWith(q)) return 1;
+    if (name.includes(q)) return 2;
+    if (words.every((w) => name.includes(w))) return 2;
+    if (desc && words.every((w) => desc.includes(w))) return 3;
+    if (lang && words.every((w) => lang.includes(w))) return 4;
+    return 5;
+  };
+
+  return matched.sort((a, b) => {
+    const ra = rankOf(a);
+    const rb = rankOf(b);
+    if (ra !== rb) return ra - rb;
+    return String(a?.name ?? "").localeCompare(String(b?.name ?? ""));
+  });
+}

@@ -5,6 +5,7 @@ import {
   CopyCheck,
   Terminal,
   Smartphone,
+  Search,
 } from "lucide-react";
 
 export default function LandingFeatures() {
@@ -26,6 +27,12 @@ export default function LandingFeatures() {
       color: "#FF9500",
       title: "Commit & Rollback",
       desc: "Full commit history with one-tap rollback and type-to-confirm safety.",
+    },
+    {
+      icon: Search,
+      color: "#FF2D55",
+      title: "Repository Search",
+      desc: "Find any repo instantly by name, description, or programming language.",
     },
     {
       icon: CopyCheck,

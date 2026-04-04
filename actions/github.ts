@@ -19,6 +19,25 @@ const getHeaders = (token: string) => ({
   "X-GitHub-Api-Version": "2022-11-28",
 });
 
+async function parseGitHubError(
+  res: Response,
+  fallback: string
+): Promise<string> {
+  const errData = await res.json().catch(() => null);
+  if (!errData) return fallback;
+
+  if (Array.isArray(errData.errors) && errData.errors.length > 0) {
+    const first = errData.errors[0];
+    if (typeof first?.message === "string" && first.message.trim()) {
+      return first.message;
+    }
+  }
+  if (typeof errData.message === "string" && errData.message.trim()) {
+    return errData.message;
+  }
+  return fallback;
+}
+
 // ---------------------------------------------------------------------------
 // Legacy auth entrypoints
 // ---------------------------------------------------------------------------
@@ -126,7 +145,9 @@ export async function searchGitHubRepos(query: string) {
   if (!session) return { error: "Session expired. Please re-authenticate." };
 
   try {
-    const encodedQuery = encodeURIComponent(`user:${session.account.login} ${query}`);
+    const encodedQuery = encodeURIComponent(
+      `user:${session.account.login} ${query}`
+    );
     const res = await fetch(
       `https://api.github.com/search/repositories?q=${encodedQuery}&per_page=100`,
       {
@@ -176,6 +197,313 @@ export async function deleteRepo(owner: string, repo: string) {
 
   revalidatePath("/dashboard");
   return { success: true };
+}
+
+// ---------------------------------------------------------------------------
+// Create Repository & Initial Commit (Empty or ZIP)
+// ---------------------------------------------------------------------------
+
+export async function createRepo(data: {
+  name: string;
+  description?: string;
+  private: boolean;
+}) {
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
+
+  try {
+    const res = await fetch("https://api.github.com/user/repos", {
+      method: "POST",
+      headers: {
+        ...getHeaders(session.token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: data.name.trim(),
+        description: data.description?.trim() || "",
+        private: data.private,
+        auto_init: false,
+      }),
+      cache: "no-store",
+    });
+
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { error: "Session expired. Please re-authenticate." };
+    }
+
+    if (res.status === 403) {
+      const msg = await parseGitHubError(
+        res,
+        "Permission denied or rate limit exceeded. Ensure your PAT has repo scope."
+      );
+      return { error: msg };
+    }
+
+    if (!res.ok) {
+      const msg = await parseGitHubError(res, "Failed to create repository.");
+      return { error: msg };
+    }
+
+    const createdRepo = await res.json();
+    revalidatePath("/dashboard");
+    return { success: true as const, repo: createdRepo };
+  } catch (error: any) {
+    return { error: error?.message || "Failed to create repository." };
+  }
+}
+
+export async function initializeRepoFile(
+  owner: string,
+  repo: string,
+  path: string,
+  contentBase64: string,
+  message: string,
+  branch: string = "main"
+) {
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
+
+  try {
+    const encodedPath = path
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+
+    const res = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}`,
+      {
+        method: "PUT",
+        headers: {
+          ...getHeaders(session.token),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message,
+          content: contentBase64,
+          branch,
+        }),
+        cache: "no-store",
+      }
+    );
+
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { error: "Session expired. Please re-authenticate." };
+    }
+
+    if (!res.ok) {
+      const msg = await parseGitHubError(
+        res,
+        `Failed to initialize file "${path}".`
+      );
+      return { error: msg };
+    }
+
+    const data = await res.json();
+    revalidatePath("/dashboard");
+    return {
+      success: true as const,
+      commitSha: (data?.commit?.sha as string) || "",
+    };
+  } catch (error: any) {
+    return { error: error?.message || "Failed to initialize repository." };
+  }
+}
+
+export async function uploadRepoBlobsBatch(
+  owner: string,
+  repo: string,
+  files: { path: string; contentBase64: string }[]
+) {
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
+
+  try {
+    const blobs = await Promise.all(
+      files.map(async (file) => {
+        const res = await fetch(
+          `https://api.github.com/repos/${owner}/${repo}/git/blobs`,
+          {
+            method: "POST",
+            headers: {
+              ...getHeaders(session.token),
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              content: file.contentBase64,
+              encoding: "base64",
+            }),
+            cache: "no-store",
+          }
+        );
+
+        if (res.status === 401) {
+          markAccountForReauth(session.account.id);
+          throw new Error("Session expired. Please re-authenticate.");
+        }
+
+        if (!res.ok) {
+          const msg = await parseGitHubError(
+            res,
+            `Failed to upload "${file.path}".`
+          );
+          throw new Error(msg);
+        }
+
+        const data = await res.json();
+        return { path: file.path, sha: data.sha as string };
+      })
+    );
+
+    return { success: true as const, blobs };
+  } catch (error: any) {
+    return { error: error?.message || "Failed to upload files." };
+  }
+}
+
+export async function finalizeRepoInitialCommit(
+  owner: string,
+  repo: string,
+  branch: string,
+  blobs: { path: string; sha: string }[],
+  message: string,
+  bootstrapCommitSha?: string
+) {
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
+  const token = session.token;
+
+  try {
+    // 1. Create a clean tree containing ONLY the uploaded ZIP files (no base_tree)
+    const treeRes = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/git/trees`,
+      {
+        method: "POST",
+        headers: {
+          ...getHeaders(token),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          tree: blobs.map((b) => ({
+            path: b.path,
+            mode: "100644",
+            type: "blob",
+            sha: b.sha,
+          })),
+        }),
+        cache: "no-store",
+      }
+    );
+
+    if (treeRes.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { error: "Session expired. Please re-authenticate." };
+    }
+    if (!treeRes.ok) {
+      const msg = await parseGitHubError(treeRes, "Failed to create Git tree.");
+      return { error: msg };
+    }
+    const treeData = await treeRes.json();
+
+    // 2. Try creating a single clean root commit (parents: []) and force-updating branch ref
+    const rootCommitRes = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/git/commits`,
+      {
+        method: "POST",
+        headers: {
+          ...getHeaders(token),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message,
+          tree: treeData.sha,
+          parents: [],
+        }),
+        cache: "no-store",
+      }
+    );
+
+    if (!rootCommitRes.ok) {
+      const msg = await parseGitHubError(
+        rootCommitRes,
+        "Failed to create initial commit."
+      );
+      return { error: msg };
+    }
+    const rootCommitData = await rootCommitRes.json();
+
+    const refUrl = `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(
+      branch
+    )}`;
+
+    const forceRefRes = await fetch(refUrl, {
+      method: "PATCH",
+      headers: {
+        ...getHeaders(token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sha: rootCommitData.sha,
+        force: true,
+      }),
+      cache: "no-store",
+    });
+
+    if (forceRefRes.ok) {
+      revalidatePath("/dashboard");
+      return { success: true as const };
+    }
+
+    // 3. Fallback if a GitHub ruleset blocks force pushes: commit on top of bootstrap commit
+    if (bootstrapCommitSha) {
+      const fallbackCommitRes = await fetch(
+        `https://api.github.com/repos/${owner}/${repo}/git/commits`,
+        {
+          method: "POST",
+          headers: {
+            ...getHeaders(token),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            message,
+            tree: treeData.sha,
+            parents: [bootstrapCommitSha],
+          }),
+          cache: "no-store",
+        }
+      );
+
+      if (fallbackCommitRes.ok) {
+        const fallbackCommitData = await fallbackCommitRes.json();
+        const fallbackRefRes = await fetch(refUrl, {
+          method: "PATCH",
+          headers: {
+            ...getHeaders(token),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            sha: fallbackCommitData.sha,
+            force: false,
+          }),
+          cache: "no-store",
+        });
+
+        if (fallbackRefRes.ok) {
+          revalidatePath("/dashboard");
+          return { success: true as const };
+        }
+      }
+    }
+
+    const msg = await parseGitHubError(
+      forceRefRes,
+      "Failed to update branch reference."
+    );
+    return { error: msg };
+  } catch (error: any) {
+    return { error: error?.message || "Failed to finalize initial commit." };
+  }
 }
 
 // ---------------------------------------------------------------------------

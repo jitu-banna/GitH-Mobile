@@ -13,6 +13,7 @@ import {
   Pencil,
   Terminal,
   Play,
+  Tag,
 } from "lucide-react";
 import { useEditStore } from "@/store/useEditStore";
 import {
@@ -30,6 +31,7 @@ import FileUploadModal from "./FileUploadModal";
 import CodeEditorModal from "./CodeEditorModal";
 import TerminalModal from "./TerminalModal";
 import ActionsModal from "./ActionsModal";
+import ReleasesModal from "./ReleasesModal";
 
 export default function EditModal() {
   const {
@@ -56,6 +58,7 @@ export default function EditModal() {
   const [isFileUploadModalOpen, setIsFileUploadModalOpen] = useState(false);
   const [isTerminalOpen, setIsTerminalOpen] = useState(false);
   const [isActionsOpen, setIsActionsOpen] = useState(false);
+  const [isReleasesOpen, setIsReleasesOpen] = useState(false);
   const [copiedStructure, setCopiedStructure] = useState(false);
 
   const [alertConfig, setAlertConfig] = useState({
@@ -128,6 +131,7 @@ export default function EditModal() {
     if (isOpen) {
       setView("tree");
       setIsActionsOpen(false);
+      setIsReleasesOpen(false);
       loadTree();
     }
   }, [isOpen, loadTree]);
@@ -301,6 +305,14 @@ export default function EditModal() {
                     <Copy className="w-3.5 h-3.5" strokeWidth={2.5} />
                   )}
                   <span>{copiedStructure ? "Copied!" : "Copy Structure"}</span>
+                </button>
+
+                <button
+                  onClick={() => setIsReleasesOpen(true)}
+                  className="h-8 px-3 flex items-center gap-1.5 rounded-lg bg-white border border-[#C6C6C8]/60 text-black active:bg-[#E5E5EA] transition-colors text-[12px] font-semibold shrink-0"
+                >
+                  <Tag className="w-3.5 h-3.5 text-[#007AFF]" strokeWidth={2.5} />
+                  <span>Releases</span>
                 </button>
 
                 <button
@@ -565,6 +577,12 @@ export default function EditModal() {
             owner={owner}
             repo={repo}
             branch={branch}
+          />
+          <ReleasesModal
+            isOpen={isReleasesOpen}
+            onClose={() => setIsReleasesOpen(false)}
+            owner={owner}
+            repo={repo}
           />
           <AlertModal
             isOpen={alertConfig.isOpen}

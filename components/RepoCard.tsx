@@ -82,16 +82,14 @@ export default function RepoCard({ repo }: { repo: any }) {
     }
   };
 
-  // Download button now opens the modal with 2 options
   const handleDownloadClick = () => {
     setIsDownloadModalOpen(true);
   };
 
-  const isPrivate = repo.private;
+  const isPrivate = Boolean(repo.private);
   const language = repo.language || null;
   const langColor = language ? languageColors[language] || languageColors.default : null;
 
-  // Full repo path — used for delete confirmation
   const fullRepoPath = `${repo.owner.login}/${repo.name}`;
 
   return (
@@ -200,7 +198,7 @@ export default function RepoCard({ repo }: { repo: any }) {
         onClose={() => setIsInfoModalOpen(false)}
       />
 
-      {/* Download Options Modal — 2 choices: Standard ZIP or 10 Text Files */}
+      {/* Download Options Modal */}
       <DownloadOptionsModal
         isOpen={isDownloadModalOpen}
         onClose={() => setIsDownloadModalOpen(false)}
@@ -209,6 +207,7 @@ export default function RepoCard({ repo }: { repo: any }) {
         branch={selectedBranch}
         repoName={repo.name}
         repoSizeKB={repo.size}
+        isPrivate={isPrivate}
       />
 
       {/* Delete Confirm */}

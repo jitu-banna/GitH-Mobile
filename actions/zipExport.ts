@@ -34,6 +34,91 @@ export type ExportSuccess = {
 
 export type ExportError = { success: false; error: string };
 
+export type BranchZipUrlResult =
+  | { success: true; url: string }
+  | { success: false; error: string };
+
+/**
+ * Resolves GitHub's 302 redirect for a branch zipball to a direct pre-signed
+ * CDN URL without buffering any archive bytes through the Next.js server.
+ */
+export async function getBranchZipUrl(
+  owner: string,
+  repo: string,
+  branch: string = "main"
+): Promise<BranchZipUrlResult> {
+  const session = getActiveSession();
+  if (!session) {
+    return {
+      success: false,
+      error: "Session expired. Please re-authenticate.",
+    };
+  }
+
+  try {
+    const apiRes = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(
+        branch
+      )}`,
+      {
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+        redirect: "manual",
+        cache: "no-store",
+      }
+    );
+
+    if (apiRes.status === 401) {
+      markAccountForReauth(session.account.id);
+      return {
+        success: false,
+        error: "Session expired. Please re-authenticate.",
+      };
+    }
+
+    if ([301, 302, 303, 307, 308].includes(apiRes.status)) {
+      const location = apiRes.headers.get("location");
+      if (location) {
+        return { success: true, url: location };
+      }
+      return {
+        success: false,
+        error: "GitHub did not return a direct ZIP download link.",
+      };
+    }
+
+    if (apiRes.ok) {
+      try {
+        await apiRes.body?.cancel();
+      } catch {
+        // noop
+      }
+      return {
+        success: false,
+        error:
+          "Direct signed URL was not provided by GitHub. Please open the repository on GitHub to download.",
+      };
+    }
+
+    const errData = await apiRes.json().catch(() => ({}));
+    return {
+      success: false,
+      error:
+        errData?.message ||
+        `Failed to generate ZIP link (status ${apiRes.status}).`,
+    };
+  } catch (err: any) {
+    console.error("[zipExport:getBranchZipUrl] Error:", err);
+    return {
+      success: false,
+      error: err?.message || "Failed to get branch ZIP link.",
+    };
+  }
+}
+
 export async function fetchRepoTextFiles(
   owner: string,
   repo: string,

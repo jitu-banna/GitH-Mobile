@@ -1,6 +1,10 @@
 "use server";
 
 import { getActiveSession, markAccountForReauth } from "@/lib/auth";
+import {
+  parseWorkflowDispatchYaml,
+  type WorkflowInputDef,
+} from "@/lib/workflowInputs";
 
 const getHeaders = (token: string) => ({
   Authorization: `Bearer ${token}`,
@@ -61,6 +65,13 @@ export type ArtifactItem = {
   expired: boolean;
   created_at: string;
   expires_at: string;
+};
+
+export type WorkflowDispatchMeta = {
+  supportsDispatch: boolean;
+  inputs: WorkflowInputDef[];
+  environments: string[];
+  workflowName?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -162,19 +173,128 @@ export async function fetchWorkflows(
 }
 
 // ---------------------------------------------------------------------------
-// Trigger Workflow Dispatch (1-Tap Run on Selected Branch)
+// Fetch & Parse Workflow YAML for workflow_dispatch Inputs
+// ---------------------------------------------------------------------------
+
+export async function fetchWorkflowDispatchMeta(
+  owner: string,
+  repo: string,
+  workflowPath: string,
+  ref: string
+): Promise<({ success: true } & WorkflowDispatchMeta) | { error: string }> {
+  const session = getActiveSession();
+  if (!session) return { error: "Session expired. Please re-authenticate." };
+
+  try {
+    const encodedPath = workflowPath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+
+    const res = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(
+        ref
+      )}`,
+      {
+        headers: getHeaders(session.token),
+        cache: "no-store",
+      }
+    );
+
+    if (res.status === 401) {
+      markAccountForReauth(session.account.id);
+      return { error: "Session expired. Please re-authenticate." };
+    }
+
+    if (res.status === 404) {
+      return {
+        error: `Workflow file "${workflowPath}" was not found on branch "${ref}".`,
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        error: await parseGitHubError(res, "Failed to read workflow file."),
+      };
+    }
+
+    const fileData = await res.json();
+    if (typeof fileData?.content !== "string") {
+      return { error: "Workflow file content is empty or unreadable." };
+    }
+
+    const yamlText = Buffer.from(
+      fileData.content.replace(/\s/g, ""),
+      "base64"
+    ).toString("utf-8");
+
+    let parsed;
+    try {
+      parsed = parseWorkflowDispatchYaml(yamlText);
+    } catch (err: any) {
+      return {
+        error: `Invalid workflow YAML: ${err?.message || "Parse failed."}`,
+      };
+    }
+
+    let environments: string[] = [];
+    const hasEnvInput = parsed.inputs.some((i) => i.type === "environment");
+    if (parsed.supportsDispatch && hasEnvInput) {
+      try {
+        const envRes = await fetch(
+          `https://api.github.com/repos/${owner}/${repo}/environments?per_page=100`,
+          {
+            headers: getHeaders(session.token),
+            cache: "no-store",
+          }
+        );
+        if (envRes.ok) {
+          const envData = await envRes.json();
+          if (Array.isArray(envData?.environments)) {
+            environments = envData.environments
+              .map((e: any) => (typeof e?.name === "string" ? e.name : ""))
+              .filter(Boolean);
+          }
+        }
+      } catch {
+        // Environments list is optional — user can still type freely
+      }
+    }
+
+    return {
+      success: true,
+      supportsDispatch: parsed.supportsDispatch,
+      inputs: parsed.inputs,
+      environments,
+      workflowName: parsed.workflowName,
+    };
+  } catch (error: any) {
+    return { error: error?.message || "Failed to load workflow configuration." };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Trigger Workflow Dispatch (Supports Branch & Custom Inputs)
 // ---------------------------------------------------------------------------
 
 export async function triggerWorkflow(
   owner: string,
   repo: string,
   workflowId: number,
-  branch: string
+  branch: string,
+  inputs?: Record<string, string>
 ): Promise<{ success: true } | { error: string }> {
   const session = getActiveSession();
   if (!session) return { error: "Session expired. Please re-authenticate." };
 
   try {
+    const body: { ref: string; inputs?: Record<string, string> } = {
+      ref: branch,
+    };
+    if (inputs && Object.keys(inputs).length > 0) {
+      body.inputs = inputs;
+    }
+
     const res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflowId}/dispatches`,
       {
@@ -183,7 +303,7 @@ export async function triggerWorkflow(
           ...getHeaders(session.token),
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ ref: branch }),
+        body: JSON.stringify(body),
         cache: "no-store",
       }
     );
@@ -197,10 +317,18 @@ export async function triggerWorkflow(
       return { success: true };
     }
 
+    if (res.status === 403) {
+      const msg = await parseGitHubError(
+        res,
+        "Permission denied. Make sure your PAT has the 'repo' and 'workflow' scopes."
+      );
+      return { error: msg };
+    }
+
     if (res.status === 422) {
       const msg = await parseGitHubError(
         res,
-        "This workflow cannot be triggered manually or requires custom inputs. Open it on GitHub to run."
+        "This workflow cannot be triggered with the provided branch or inputs."
       );
       return { error: msg };
     }

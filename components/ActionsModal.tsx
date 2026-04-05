@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X,
@@ -22,7 +22,6 @@ import {
 import {
   fetchWorkflowRuns,
   fetchWorkflows,
-  triggerWorkflow,
   cancelWorkflowRun,
   rerunWorkflowRun,
   fetchRunArtifacts,
@@ -34,6 +33,7 @@ import {
 import { formatSize } from "@/lib/utils";
 import ConfirmModal from "./ConfirmModal";
 import AlertModal from "./AlertModal";
+import WorkflowDispatchModal from "./WorkflowDispatchModal";
 
 interface ActionsModalProps {
   isOpen: boolean;
@@ -136,7 +136,7 @@ export default function ActionsModal({
   const [refreshing, setRefreshing] = useState(false);
 
   const [busyRunId, setBusyRunId] = useState<number | null>(null);
-  const [triggeringWorkflowId, setTriggeringWorkflowId] = useState<number | null>(
+  const [dispatchWorkflow, setDispatchWorkflow] = useState<WorkflowItem | null>(
     null
   );
 
@@ -155,6 +155,8 @@ export default function ActionsModal({
   const [confirmCancelRun, setConfirmCancelRun] =
     useState<WorkflowRunItem | null>(null);
   const [cancelling, setCancelling] = useState(false);
+
+  const refreshTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   const [alertConfig, setAlertConfig] = useState<{
     isOpen: boolean;
@@ -175,6 +177,11 @@ export default function ActionsModal({
   ) => {
     setAlertConfig({ isOpen: true, message, type, title });
   };
+
+  const clearScheduledRefreshes = useCallback(() => {
+    refreshTimersRef.current.forEach((t) => clearTimeout(t));
+    refreshTimersRef.current = [];
+  }, []);
 
   const loadRuns = useCallback(
     async (silent = false) => {
@@ -198,6 +205,16 @@ export default function ActionsModal({
     [owner, repo, branch, branchOnly]
   );
 
+  const scheduleRunRefreshes = useCallback(() => {
+    clearScheduledRefreshes();
+    [1500, 4000, 7500].forEach((delay) => {
+      const id = setTimeout(() => {
+        loadRuns(true);
+      }, delay);
+      refreshTimersRef.current.push(id);
+    });
+  }, [clearScheduledRefreshes, loadRuns]);
+
   const loadWorkflows = useCallback(
     async (silent = false) => {
       if (!owner || !repo) return;
@@ -216,21 +233,30 @@ export default function ActionsModal({
     [owner, repo]
   );
 
-  // Reset & initial fetch when modal opens
+  // Reset UI & load workflows once when modal opens or repo changes
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      clearScheduledRefreshes();
+      setDispatchWorkflow(null);
+      return;
+    }
     setTab("runs");
     setExpandedRunId(null);
     setArtifactsMap({});
-    loadRuns(false);
+    setDispatchWorkflow(null);
     loadWorkflows(false);
-  }, [isOpen, owner, repo, branch, loadRuns, loadWorkflows]);
+  }, [isOpen, owner, repo, branch, loadWorkflows, clearScheduledRefreshes]);
 
-  // Refetch runs when branch filter toggles while open
+  // Fetch runs on open and whenever branch filter changes (single fetch)
   useEffect(() => {
     if (!isOpen) return;
     loadRuns(false);
-  }, [branchOnly, isOpen, loadRuns]);
+  }, [isOpen, loadRuns]);
+
+  // Cleanup any pending timers on unmount
+  useEffect(() => {
+    return () => clearScheduledRefreshes();
+  }, [clearScheduledRefreshes]);
 
   const hasActiveRuns = useMemo(
     () => runs.some((r) => isRunActive(r.status)),
@@ -268,25 +294,13 @@ export default function ActionsModal({
     );
   };
 
-  const handleTriggerWorkflow = async (wf: WorkflowItem) => {
-    if (triggeringWorkflowId !== null) return;
-    setTriggeringWorkflowId(wf.id);
-    try {
-      const res = await triggerWorkflow(owner, repo, wf.id, branch);
-      if ("error" in res) {
-        showAlert(res.error, "error", "Could Not Run Workflow");
-        return;
-      }
-
-      setTab("runs");
-      // GitHub registers workflow_dispatch runs asynchronously (~1s delay)
-      await loadRuns(true);
-      setTimeout(() => {
-        loadRuns(true);
-      }, 1500);
-    } finally {
-      setTriggeringWorkflowId(null);
+  const handleWorkflowTriggered = (triggeredBranch: string) => {
+    if (branchOnly && triggeredBranch !== branch) {
+      setBranchOnly(false);
     }
+    setTab("runs");
+    loadRuns(true);
+    scheduleRunRefreshes();
   };
 
   const handleRerun = async (run: WorkflowRunItem) => {
@@ -299,9 +313,7 @@ export default function ActionsModal({
         return;
       }
       await loadRuns(true);
-      setTimeout(() => {
-        loadRuns(true);
-      }, 1500);
+      scheduleRunRefreshes();
     } finally {
       setBusyRunId(null);
     }
@@ -318,9 +330,7 @@ export default function ActionsModal({
         return;
       }
       await loadRuns(true);
-      setTimeout(() => {
-        loadRuns(true);
-      }, 1500);
+      scheduleRunRefreshes();
     } finally {
       setCancelling(false);
     }
@@ -787,12 +797,12 @@ export default function ActionsModal({
                 ) : (
                   <div className="flex flex-col gap-2.5">
                     <div className="px-1 text-[12px] text-[#8E8E93] leading-snug">
-                      Runs will trigger on branch{" "}
-                      <span className="font-mono font-semibold text-black">
-                        {branch}
-                      </span>
-                      . Workflows requiring custom inputs can be launched from
-                      GitHub.
+                      Tap <span className="font-semibold text-black">Run</span>{" "}
+                      on any workflow to pick a branch and fill in{" "}
+                      <span className="font-mono text-black">
+                        workflow_dispatch
+                      </span>{" "}
+                      inputs.
                     </div>
 
                     {loadingWorkflows ? (
@@ -816,7 +826,6 @@ export default function ActionsModal({
                     ) : (
                       workflows.map((wf) => {
                         const isActive = wf.state === "active";
-                        const isTriggering = triggeringWorkflowId === wf.id;
                         return (
                           <div
                             key={wf.id}
@@ -840,21 +849,15 @@ export default function ActionsModal({
 
                             <button
                               type="button"
-                              onClick={() => handleTriggerWorkflow(wf)}
-                              disabled={
-                                !isActive || triggeringWorkflowId !== null
-                              }
+                              onClick={() => setDispatchWorkflow(wf)}
+                              disabled={!isActive}
                               className="px-3 py-1.5 rounded-xl bg-[#007AFF] active:bg-[#0062CC] text-white text-[12px] font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-40 shrink-0"
                             >
-                              {isTriggering ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Play
-                                  className="w-3.5 h-3.5 fill-current"
-                                  strokeWidth={2.2}
-                                />
-                              )}
-                              {isTriggering ? "Running…" : "Run"}
+                              <Play
+                                className="w-3.5 h-3.5 fill-current"
+                                strokeWidth={2.2}
+                              />
+                              Run
                             </button>
                           </div>
                         );
@@ -867,6 +870,17 @@ export default function ActionsModal({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Workflow Dispatch Sheet (Branch + Dynamic Inputs) */}
+      <WorkflowDispatchModal
+        isOpen={dispatchWorkflow !== null}
+        workflow={dispatchWorkflow}
+        owner={owner}
+        repo={repo}
+        defaultBranch={branch}
+        onClose={() => setDispatchWorkflow(null)}
+        onTriggered={handleWorkflowTriggered}
+      />
 
       {/* Cancel Run Confirm */}
       <ConfirmModal

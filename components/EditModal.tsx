@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X,
@@ -15,7 +15,7 @@ import {
   Play,
   Tag,
 } from "lucide-react";
-import { useEditStore } from "@/store/useEditStore";
+import { useEditStore, type QueueItem } from "@/store/useEditStore";
 import {
   getRepoTree,
   commitMultipleFiles,
@@ -33,6 +33,28 @@ import TerminalModal from "./TerminalModal";
 import ActionsModal from "./ActionsModal";
 import ReleasesModal from "./ReleasesModal";
 
+const COMMIT_PREFIXES = ["feat:", "fix:", "refactor:", "docs:", "chore:"] as const;
+const KNOWN_PREFIX_RE = /^(feat|fix|refactor|docs|chore):\s*/i;
+
+function buildDefaultCommitMessage(queue: QueueItem[]): string {
+  if (queue.length === 0) return "";
+
+  if (queue.length === 1) {
+    const item = queue[0];
+    const fileName = item.path.split("/").pop() || item.path;
+    if (item.isDelete) return `Delete ${fileName}`;
+    if (item.sha === null) return `Add ${fileName}`;
+    return `Update ${fileName}`;
+  }
+
+  const delCount = queue.filter((q) => q.isDelete).length;
+  const modCount = queue.length - delCount;
+
+  if (delCount === 0) return `Update ${modCount} files`;
+  if (modCount === 0) return `Delete ${delCount} files`;
+  return `Update ${modCount} ${modCount === 1 ? "file" : "files"}, delete ${delCount} ${delCount === 1 ? "file" : "files"}`;
+}
+
 export default function EditModal() {
   const {
     isOpen,
@@ -40,6 +62,8 @@ export default function EditModal() {
     repo,
     branch,
     queue,
+    commitMessage,
+    setCommitMessage,
     closeModal,
     removeFromQueue,
     clearQueue,
@@ -61,6 +85,8 @@ export default function EditModal() {
   const [isReleasesOpen, setIsReleasesOpen] = useState(false);
   const [copiedStructure, setCopiedStructure] = useState(false);
 
+  const commitInputRef = useRef<HTMLInputElement>(null);
+
   const [alertConfig, setAlertConfig] = useState({
     isOpen: false,
     message: "",
@@ -72,6 +98,16 @@ export default function EditModal() {
     msg: "",
   });
   const [isRollingBack, setIsRollingBack] = useState(false);
+
+  const defaultCommitMessage = useMemo(
+    () => buildDefaultCommitMessage(queue),
+    [queue]
+  );
+
+  const activePrefix = useMemo(() => {
+    const match = commitMessage.match(KNOWN_PREFIX_RE);
+    return match ? `${match[1].toLowerCase()}:` : null;
+  }, [commitMessage]);
 
   const showAlert = (message: string, type: any = "info") => {
     setAlertConfig({ isOpen: true, message, type });
@@ -136,12 +172,33 @@ export default function EditModal() {
     }
   }, [isOpen, loadTree]);
 
+  const handleApplyPrefix = (prefix: string) => {
+    if (isCommitting) return;
+    const stripped = commitMessage.replace(KNOWN_PREFIX_RE, "");
+    if (activePrefix === prefix) {
+      setCommitMessage(stripped);
+    } else {
+      setCommitMessage(`${prefix} ${stripped.trimStart()}`);
+    }
+    requestAnimationFrame(() => {
+      commitInputRef.current?.focus();
+    });
+  };
+
   const handleCommit = async () => {
     if (queue.length === 0) return showAlert("Queue is empty", "error");
 
+    const finalMessage = commitMessage.trim() || defaultCommitMessage;
+
     setCommitting(true);
     try {
-      const res = await commitMultipleFiles(owner, repo, branch, queue);
+      const res = await commitMultipleFiles(
+        owner,
+        repo,
+        branch,
+        queue,
+        finalMessage
+      );
       if (res.error) throw new Error(res.error);
       showAlert("Commit successful 🚀", "success");
       clearQueue();
@@ -211,6 +268,8 @@ export default function EditModal() {
           return a.localeCompare(b);
         })
     : [];
+
+  const msgLen = commitMessage.trim().length;
 
   return (
     <AnimatePresence>
@@ -455,7 +514,7 @@ export default function EditModal() {
             </div>
 
             {view === "tree" && (
-              <div className="bg-[#F2F2F7] border-t border-[#C6C6C8]/40 px-3 pt-3 pb-3 shrink-0">
+              <div className="bg-[#F2F2F7] border-t border-[#C6C6C8]/40 px-3 pt-3 pb-3 pb-safe shrink-0">
                 <div className="flex items-center justify-between mb-2 px-1">
                   <span className="text-[12px] font-semibold text-[#8E8E93] uppercase tracking-wider">
                     Commit Queue
@@ -465,7 +524,7 @@ export default function EditModal() {
                   </span>
                 </div>
 
-                <div className="max-h-[22vh] overflow-y-auto flex flex-col gap-1.5 mb-3 custom-scrollbar">
+                <div className="max-h-[20vh] overflow-y-auto flex flex-col gap-1.5 mb-2.5 custom-scrollbar">
                   {queue.length === 0 ? (
                     <div className="text-center text-[13px] text-[#8E8E93] py-4 bg-white rounded-xl">
                       No files in queue
@@ -493,7 +552,8 @@ export default function EditModal() {
                         </div>
                         <button
                           onClick={() => removeFromQueue(item.path)}
-                          className="w-6 h-6 flex items-center justify-center rounded-full bg-[#FF3B30]/15 text-[#FF3B30] active:bg-[#FF3B30]/30 transition-colors shrink-0"
+                          disabled={isCommitting}
+                          className="w-6 h-6 flex items-center justify-center rounded-full bg-[#FF3B30]/15 text-[#FF3B30] active:bg-[#FF3B30]/30 transition-colors disabled:opacity-40 shrink-0"
                         >
                           <X className="w-3 h-3" strokeWidth={2.5} />
                         </button>
@@ -501,6 +561,82 @@ export default function EditModal() {
                     ))
                   )}
                 </div>
+
+                {queue.length > 0 && (
+                  <div className="mb-2.5 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
+                        {COMMIT_PREFIXES.map((prefix) => {
+                          const isSelected = activePrefix === prefix;
+                          return (
+                            <button
+                              key={prefix}
+                              type="button"
+                              onClick={() => handleApplyPrefix(prefix)}
+                              disabled={isCommitting}
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold transition-colors shrink-0 disabled:opacity-40 ${
+                                isSelected
+                                  ? "bg-[#007AFF] text-white"
+                                  : "bg-white text-black/70 border border-[#C6C6C8]/50 active:bg-[#E5E5EA]"
+                              }`}
+                            >
+                              {prefix}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {msgLen > 0 && (
+                        <span
+                          className={`text-[11px] font-mono font-medium shrink-0 ${
+                            msgLen > 72 ? "text-[#FF9500]" : "text-[#8E8E93]"
+                          }`}
+                        >
+                          {msgLen}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="relative">
+                      <input
+                        ref={commitInputRef}
+                        type="text"
+                        value={commitMessage}
+                        onChange={(e) => setCommitMessage(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === "Enter" &&
+                            !isCommitting &&
+                            queue.length > 0
+                          ) {
+                            e.preventDefault();
+                            handleCommit();
+                          }
+                        }}
+                        disabled={isCommitting}
+                        autoComplete="off"
+                        spellCheck={false}
+                        enterKeyHint="send"
+                        placeholder={defaultCommitMessage || "Commit message…"}
+                        aria-label="Commit message"
+                        className="w-full pl-3 pr-9 py-2.5 bg-white rounded-xl text-[14px] text-black placeholder:text-[#8E8E93] outline-none focus:ring-2 focus:ring-[#007AFF]/40 transition-all disabled:opacity-50"
+                      />
+                      {commitMessage && !isCommitting && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCommitMessage("");
+                            commitInputRef.current?.focus();
+                          }}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 flex items-center justify-center rounded-full bg-black/[0.06] text-[#8E8E93] active:bg-black/10 transition-colors"
+                          aria-label="Clear commit message"
+                        >
+                          <X className="w-3.5 h-3.5" strokeWidth={2.5} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center gap-2">
                   <button

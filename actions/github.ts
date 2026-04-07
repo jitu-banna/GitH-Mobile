@@ -647,7 +647,8 @@ export async function commitMultipleFiles(
   owner: string,
   repo: string,
   branch: string,
-  files: any[]
+  files: any[],
+  customMessage?: string
 ) {
   const session = getActiveSession();
   if (!session) throw new Error("No active session");
@@ -700,9 +701,13 @@ export async function commitMultipleFiles(
     if (!res.ok) throw new Error("Failed to create tree");
     const newTreeData = await res.json();
 
-    const message = files.some((f) => f.isDelete)
-      ? "Updates & Deletions via Repo Manager 🚀"
-      : "Update via Repo Manager 🚀";
+    const trimmedCustom =
+      typeof customMessage === "string" ? customMessage.trim() : "";
+    const message =
+      trimmedCustom ||
+      (files.some((f) => f.isDelete)
+        ? "Updates & Deletions via Repo Manager 🚀"
+        : "Update via Repo Manager 🚀");
 
     res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/git/commits`,

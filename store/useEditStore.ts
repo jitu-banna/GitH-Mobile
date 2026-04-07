@@ -21,6 +21,7 @@ interface EditState {
   repo: string;
   branch: string;
   queue: QueueItem[];
+  commitMessage: string;
 
   isEditMode: boolean;
   editingFile: EditingFile | null;
@@ -29,6 +30,7 @@ interface EditState {
   toggleEditMode: () => void;
   setEditingFile: (file: EditingFile | null) => void;
   setCommitting: (v: boolean) => void;
+  setCommitMessage: (msg: string) => void;
 
   openModal: (owner: string, repo: string, branch: string) => void;
   closeModal: () => void;
@@ -46,6 +48,7 @@ export const useEditStore = create<EditState>((set) => ({
   repo: "",
   branch: "main",
   queue: [],
+  commitMessage: "",
 
   isEditMode: false,
   editingFile: null,
@@ -54,6 +57,7 @@ export const useEditStore = create<EditState>((set) => ({
   toggleEditMode: () => set((state) => ({ isEditMode: !state.isEditMode })),
   setEditingFile: (file) => set({ editingFile: file }),
   setCommitting: (v) => set({ isCommitting: v }),
+  setCommitMessage: (msg) => set({ commitMessage: msg }),
 
   openModal: (owner, repo, branch) =>
     set({
@@ -62,6 +66,7 @@ export const useEditStore = create<EditState>((set) => ({
       repo,
       branch,
       queue: [],
+      commitMessage: "",
       isEditMode: false,
       editingFile: null,
     }),
@@ -73,6 +78,7 @@ export const useEditStore = create<EditState>((set) => ({
       repo: "",
       branch: "main",
       queue: [],
+      commitMessage: "",
       isEditMode: false,
       editingFile: null,
       isCommitting: false,
@@ -90,9 +96,15 @@ export const useEditStore = create<EditState>((set) => ({
     }),
 
   removeFromQueue: (path) =>
-    set((state) => ({ queue: state.queue.filter((q) => q.path !== path) })),
+    set((state) => {
+      const nextQueue = state.queue.filter((q) => q.path !== path);
+      return {
+        queue: nextQueue,
+        commitMessage: nextQueue.length === 0 ? "" : state.commitMessage,
+      };
+    }),
 
-  clearQueue: () => set({ queue: [] }),
+  clearQueue: () => set({ queue: [], commitMessage: "" }),
 
   resetForAccountSwitch: () =>
     set({
@@ -101,6 +113,7 @@ export const useEditStore = create<EditState>((set) => ({
       repo: "",
       branch: "main",
       queue: [],
+      commitMessage: "",
       isEditMode: false,
       editingFile: null,
       isCommitting: false,

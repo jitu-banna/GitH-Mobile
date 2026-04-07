@@ -19,6 +19,13 @@ const getHeaders = (token: string) => ({
   "X-GitHub-Api-Version": "2022-11-28",
 });
 
+function encodeRepoPath(path: string): string {
+  return path
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 async function parseGitHubError(
   res: Response,
   fallback: string
@@ -265,10 +272,7 @@ export async function initializeRepoFile(
   if (!session) return { error: "Session expired. Please re-authenticate." };
 
   try {
-    const encodedPath = path
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
+    const encodedPath = encodeRepoPath(path);
 
     const res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}`,
@@ -516,7 +520,7 @@ export async function fetchBranches(owner: string, repo: string) {
 
   const res = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/branches`,
-    { headers: getHeaders(session.token) }
+    { headers: getHeaders(session.token), cache: "no-store" }
   );
   if (res.status === 401) {
     markAccountForReauth(session.account.id);
@@ -535,8 +539,10 @@ export async function getRepoTree(
   if (!session) throw new Error("No active session");
 
   const res = await fetch(
-    `https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?recursive=1`,
-    { headers: getHeaders(session.token) }
+    `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(
+      branch
+    )}?recursive=1`,
+    { headers: getHeaders(session.token), cache: "no-store" }
   );
   if (res.status === 401) {
     markAccountForReauth(session.account.id);
@@ -556,15 +562,21 @@ export async function getFileContent(
   const session = getActiveSession();
   if (!session) throw new Error("No active session");
 
+  const encodedPath = encodeRepoPath(path);
   const res = await fetch(
-    `https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=${branch}`,
-    { headers: getHeaders(session.token) }
+    `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(
+      branch
+    )}`,
+    { headers: getHeaders(session.token), cache: "no-store" }
   );
   if (res.status === 401) {
     markAccountForReauth(session.account.id);
     throw new Error("Session expired. Please re-authenticate.");
   }
-  if (!res.ok) throw new Error("Failed to fetch file content");
+  if (!res.ok) {
+    const msg = await parseGitHubError(res, "Failed to fetch file content");
+    throw new Error(msg);
+  }
   return res.json();
 }
 
@@ -577,8 +589,10 @@ export async function fetchCommitHistory(
   if (!session) throw new Error("No active session");
 
   const res = await fetch(
-    `https://api.github.com/repos/${owner}/${repo}/commits?sha=${branch}&per_page=15`,
-    { headers: getHeaders(session.token) }
+    `https://api.github.com/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(
+      branch
+    )}&per_page=15`,
+    { headers: getHeaders(session.token), cache: "no-store" }
   );
   if (res.status === 401) {
     markAccountForReauth(session.account.id);
@@ -653,11 +667,12 @@ export async function commitMultipleFiles(
   const session = getActiveSession();
   if (!session) throw new Error("No active session");
   const token = session.token;
+  const encodedBranch = encodeURIComponent(branch);
 
   try {
     let res = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${branch}`,
-      { headers: getHeaders(token) }
+      `https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${encodedBranch}`,
+      { headers: getHeaders(token), cache: "no-store" }
     );
     if (res.status === 401) {
       markAccountForReauth(session.account.id);
@@ -669,7 +684,7 @@ export async function commitMultipleFiles(
 
     res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/git/commits/${latestCommitSha}`,
-      { headers: getHeaders(token) }
+      { headers: getHeaders(token), cache: "no-store" }
     );
     const commitData = await res.json();
     const baseTreeSha = commitData.tree.sha;
@@ -725,7 +740,7 @@ export async function commitMultipleFiles(
     const newCommitData = await res.json();
 
     res = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${branch}`,
+      `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${encodedBranch}`,
       {
         method: "PATCH",
         headers: getHeaders(token),
@@ -750,11 +765,12 @@ export async function rollbackToCommit(
   const session = getActiveSession();
   if (!session) throw new Error("No active session");
   const token = session.token;
+  const encodedBranch = encodeURIComponent(branch);
 
   try {
     let res = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${branch}`,
-      { headers: getHeaders(token) }
+      `https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${encodedBranch}`,
+      { headers: getHeaders(token), cache: "no-store" }
     );
     if (res.status === 401) {
       markAccountForReauth(session.account.id);
@@ -766,7 +782,7 @@ export async function rollbackToCommit(
 
     res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/git/commits/${targetCommitSha}`,
-      { headers: getHeaders(token) }
+      { headers: getHeaders(token), cache: "no-store" }
     );
     if (!res.ok) throw new Error("Failed to get target commit");
     const targetCommitObj = await res.json();
@@ -791,7 +807,7 @@ export async function rollbackToCommit(
     const newCommitData = await res.json();
 
     res = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${branch}`,
+      `https://api.github.com/repos/${owner}/${repo}/git/refs/heads/${encodedBranch}`,
       {
         method: "PATCH",
         headers: getHeaders(token),

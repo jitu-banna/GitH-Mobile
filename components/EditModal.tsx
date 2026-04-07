@@ -706,6 +706,7 @@ export default function EditModal() {
             branch={branch}
             treeData={treeData}
             setTreeData={setTreeData}
+            onRefreshTree={loadTree}
           />
           <ActionsModal
             isOpen={isActionsOpen}

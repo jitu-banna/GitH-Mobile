@@ -78,14 +78,17 @@ export default function CodeEditorModal() {
     try {
       const newSize = new Blob([text]).size;
       const contentBase64 = encodeBase64(text);
+      const originalSha = editingFile.sha || null;
 
       if (currentPath !== editingFile.path) {
-        addToQueue({
-          path: editingFile.path,
-          sha: editingFile.sha,
-          isDelete: true,
-          sizeDiff: -editingFile.oldSize,
-        });
+        if (originalSha !== null) {
+          addToQueue({
+            path: editingFile.path,
+            sha: originalSha,
+            isDelete: true,
+            sizeDiff: -editingFile.oldSize,
+          });
+        }
 
         addToQueue({
           path: currentPath,
@@ -97,10 +100,10 @@ export default function CodeEditorModal() {
       } else {
         addToQueue({
           path: editingFile.path,
-          sha: editingFile.sha,
+          sha: originalSha,
           contentBase64,
           isDelete: false,
-          sizeDiff: newSize - editingFile.oldSize,
+          sizeDiff: originalSha === null ? newSize : newSize - editingFile.oldSize,
         });
       }
 
@@ -160,7 +163,10 @@ export default function CodeEditorModal() {
                       </div>
                     )}
                   </div>
-                  <Pencil className="w-3.5 h-3.5 text-[#8E8E93] shrink-0" strokeWidth={2.3} />
+                  <Pencil
+                    className="w-3.5 h-3.5 text-[#8E8E93] shrink-0"
+                    strokeWidth={2.3}
+                  />
                 </button>
 
                 <button
@@ -206,9 +212,25 @@ export default function CodeEditorModal() {
                     className="flex-1 sm:flex-none px-5 py-2 flex items-center justify-center gap-2 text-[15px] font-semibold text-white bg-[#007AFF] active:bg-[#0062CC] rounded-xl transition-colors disabled:opacity-40"
                   >
                     {isSaving ? (
-                      <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2.5" strokeOpacity="0.3" />
-                        <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                      <svg
+                        className="w-4 h-4 animate-spin"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                      >
+                        <circle
+                          cx="12"
+                          cy="12"
+                          r="9"
+                          stroke="currentColor"
+                          strokeWidth="2.5"
+                          strokeOpacity="0.3"
+                        />
+                        <path
+                          d="M21 12a9 9 0 0 0-9-9"
+                          stroke="currentColor"
+                          strokeWidth="2.5"
+                          strokeLinecap="round"
+                        />
                       </svg>
                     ) : (
                       <Save className="w-4 h-4" strokeWidth={2.3} />

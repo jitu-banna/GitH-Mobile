@@ -1,11 +1,29 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, CornerDownLeft } from "lucide-react";
+import {
+  X,
+  CornerDownLeft,
+  ArrowUp,
+  ArrowDown,
+  Folder,
+  FileText,
+  Pencil,
+  Layers,
+} from "lucide-react";
 import { useEditStore } from "@/store/useEditStore";
-import { getFileContent } from "@/actions/github";
-import { decodeBase64 } from "@/lib/utils";
+import {
+  AVAILABLE_COMMANDS,
+  executeParsedCommand,
+} from "@/lib/terminal/executor";
+import { getAutocompleteContext, parseScript } from "@/lib/terminal/parser";
+import type {
+  BatchSummary,
+  LogEntry,
+  TerminalContext,
+} from "@/lib/terminal/types";
+import { cloneTree, getPathSuggestions } from "@/lib/terminal/vfs";
 
 interface TerminalModalProps {
   isOpen: boolean;
@@ -15,19 +33,62 @@ interface TerminalModalProps {
   branch: string;
   treeData: any;
   setTreeData: (data: any) => void;
+  onRefreshTree?: () => void;
 }
 
-type LogEntry = {
-  type: "command" | "success" | "error" | "info";
-  text: string;
-};
+const HISTORY_STORAGE_KEY = "gith_terminal_history_v2";
+const MAX_HISTORY = 40;
+
+const QUICK_CHIPS = [
+  { label: "ls", value: "ls", autoRun: true },
+  { label: "cd ..", value: "cd ..", autoRun: true },
+  { label: "mkdir", value: "mkdir ", autoRun: false },
+  { label: "touch", value: "touch ", autoRun: false },
+  { label: "mv", value: "mv ", autoRun: false },
+  { label: "cp", value: "cp ", autoRun: false },
+  { label: "rm", value: "rm ", autoRun: false },
+  { label: "cat", value: "cat ", autoRun: false },
+  { label: "edit", value: "edit ", autoRun: false },
+  { label: "find", value: "find ", autoRun: false },
+  { label: "status", value: "status", autoRun: true },
+  { label: "help", value: "help", autoRun: true },
+  { label: "&&", value: " && ", autoRun: false },
+] as const;
 
 const INITIAL_LOGS: LogEntry[] = [
-  { type: "info", text: "GitH Mobile Terminal" },
-  { type: "info", text: "Available commands: mkdir, mv" },
-  { type: "info", text: "Tip: Paste multiple commands — one per line." },
+  { type: "info", text: "GitH Mobile Terminal v2" },
+  {
+    type: "info",
+    text: 'Type "help" for commands · Supports quotes, *, **, &&, and multi-line paste.',
+  },
   { type: "info", text: "" },
 ];
+
+function loadSavedHistory(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string").slice(-MAX_HISTORY)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(items: string[]) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      HISTORY_STORAGE_KEY,
+      JSON.stringify(items.slice(-MAX_HISTORY))
+    );
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
 
 export default function TerminalModal({
   isOpen,
@@ -37,29 +98,47 @@ export default function TerminalModal({
   branch,
   treeData,
   setTreeData,
+  onRefreshTree,
 }: TerminalModalProps) {
-  const { queue, addToQueue } = useEditStore();
+  const queueLength = useEditStore((s) => s.queue.length);
+
   const [input, setInput] = useState("");
+  const [cwd, setCwd] = useState("");
   const [logs, setLogs] = useState<LogEntry[]>(INITIAL_LOGS);
   const [loading, setLoading] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<BatchSummary | null>(null);
+
+  const [history, setHistory] = useState<string[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<number>(-1);
+  const draftBeforeHistoryRef = useRef<string>("");
+
   const logEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  // Load persisted history once
+  useEffect(() => {
+    setHistory(loadSavedHistory());
+  }, []);
+
+  // Reset session UI when opening/closing or switching repo/branch
   useEffect(() => {
     if (isOpen) {
-      setTimeout(() => textareaRef.current?.focus(), 350);
+      setTimeout(() => textareaRef.current?.focus(), 300);
     } else {
       setInput("");
+      setCwd("");
       setLogs(INITIAL_LOGS);
       setLoading(false);
+      setBatchSummary(null);
+      setHistoryCursor(-1);
     }
-  }, [isOpen]);
+  }, [isOpen, owner, repo, branch]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
-  // Auto-resize textarea based on content
+  // Auto-resize textarea
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -67,263 +146,311 @@ export default function TerminalModal({
     ta.style.height = Math.min(ta.scrollHeight, 120) + "px";
   }, [input]);
 
-  const addLog = (entry: LogEntry) => setLogs((prev) => [...prev, entry]);
+  const appendLog = useCallback((entry: LogEntry) => {
+    setLogs((prev) => [...prev, entry]);
+  }, []);
 
-  const findNode = (path: string): any => {
-    const parts = path.split("/").filter(Boolean);
-    let current = treeData;
-    for (let i = 0; i < parts.length; i++) {
-      if (!current || !current[parts[i]]) return null;
-      current = current[parts[i]];
-    }
-    return current?._info || null;
-  };
+  const recordHistory = useCallback((rawInput: string) => {
+    const cleaned = rawInput.trim();
+    if (!cleaned) return;
+    setHistory((prev) => {
+      if (prev[prev.length - 1] === cleaned) return prev;
+      const next = [...prev, cleaned].slice(-MAX_HISTORY);
+      saveHistory(next);
+      return next;
+    });
+    setHistoryCursor(-1);
+  }, []);
 
-  const folderExists = (path: string): boolean => {
-    const node = findNode(path);
-    return node?.type === "tree";
-  };
+  // Run any single-line or multi-line script with a single mutable workingTree
+  const runScript = useCallback(
+    async (scriptText: string, options?: { record?: boolean }) => {
+      if (loading) return;
+      const trimmed = scriptText.trim();
+      if (!trimmed) return;
 
-  const createFolderInTree = (
-    folderPath: string
-  ): { success?: boolean; error?: string } => {
-    const newTree = JSON.parse(JSON.stringify(treeData || {}));
-    const parts = folderPath.split("/").filter(Boolean);
-    let current = newTree;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      if (!current[part]) {
-        current[part] = {
-          _info: { type: "tree", path: parts.slice(0, i + 1).join("/") },
-        };
-      } else if (current[part]._info?.type !== "tree") {
-        return { error: `Conflict: "${part}" is a file, not a folder` };
-      }
-      current = current[part];
-    }
-    setTreeData(newTree);
-    return { success: true };
-  };
+      const commands = parseScript(trimmed);
+      if (commands.length === 0) return;
 
-  const executeMkdir = (path: string) => {
-    const cleanPath = path.replace(/^\/+|\/+$/g, "");
-    if (!cleanPath) {
-      addLog({ type: "error", text: "Invalid path" });
-      return;
-    }
-    if (folderExists(cleanPath)) {
-      addLog({ type: "error", text: `Folder already exists: ${cleanPath}` });
-      return;
-    }
-    const result = createFolderInTree(cleanPath);
-    if (result.error) {
-      addLog({ type: "error", text: result.error });
-    } else {
-      addLog({ type: "success", text: `✓ Folder created: ${cleanPath}/` });
-      addLog({
-        type: "info",
-        text: "  Note: Empty folders are UI-only until you add files.",
-      });
-    }
-  };
-
-  const executeMv = async (source: string, dest: string) => {
-    const cleanSource = source.replace(/^\/+/, "");
-    let cleanDest = dest.replace(/^\/+/, "");
-
-    if (!cleanSource || !cleanDest) {
-      addLog({ type: "error", text: "Invalid paths" });
-      return;
-    }
-
-    const sourceNode = findNode(cleanSource);
-    if (!sourceNode || sourceNode.type !== "blob") {
-      addLog({ type: "error", text: `Source not found: ${cleanSource}` });
-      return;
-    }
-
-    const sourceName = cleanSource.split("/").pop() || "";
-    const hasTrailingSlash = dest.endsWith("/");
-    const destNode = findNode(cleanDest.replace(/\/+$/, ""));
-
-    let finalDest: string;
-    if (hasTrailingSlash) {
-      if (!destNode || destNode.type !== "tree") {
-        const result = createFolderInTree(cleanDest);
-        if (result.error) {
-          addLog({ type: "error", text: result.error });
-          return;
-        }
-      }
-      finalDest = cleanDest.replace(/\/+$/, "") + "/" + sourceName;
-    } else if (destNode?.type === "tree") {
-      finalDest = cleanDest + "/" + sourceName;
-    } else {
-      finalDest = cleanDest;
-    }
-
-    if (finalDest === cleanSource) {
-      addLog({ type: "error", text: "Source and destination are the same" });
-      return;
-    }
-
-    if (findNode(finalDest)) {
-      addLog({
-        type: "error",
-        text: `Destination already exists: ${finalDest}`,
-      });
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const queueItem = queue.find(
-        (q) => q.path === cleanSource && !q.isDelete
-      );
-
-      let contentBase64: string;
-      let newSize: number;
-
-      if (queueItem?.contentBase64) {
-        addLog({
-          type: "info",
-          text: `Using pending content for ${cleanSource}…`,
-        });
-        contentBase64 = queueItem.contentBase64;
-        newSize = queueItem.sizeDiff || 0;
-      } else {
-        addLog({ type: "info", text: `Fetching ${cleanSource}…` });
-        const data = await getFileContent(owner, repo, cleanSource, branch);
-        contentBase64 = data.content.replace(/\s/g, "");
-        const decoded = decodeBase64(data.content);
-        newSize = new Blob([decoded]).size;
+      if (options?.record !== false) {
+        recordHistory(trimmed);
       }
 
-      const oldSize = sourceNode.size || 0;
+      setLoading(true);
+      setBatchSummary(null);
 
-      addToQueue({
-        path: cleanSource,
-        sha: sourceNode.sha,
-        isDelete: true,
-        sizeDiff: -oldSize,
-      });
-      addToQueue({
-        path: finalDest,
-        sha: null,
-        contentBase64,
-        isDelete: false,
-        sizeDiff: newSize,
-      });
+      // Single mutable tree clone fixes stale React state during multi-line batches
+      const workingTree = cloneTree(treeData);
+      let currentCwd = cwd;
+      let anyTreeMutated = false;
+      let shouldRefreshTree = false;
+      let succeeded = 0;
+      let failed = 0;
 
-      const newTree = JSON.parse(JSON.stringify(treeData || {}));
-      const srcParts = cleanSource.split("/");
-      let cur = newTree;
-      for (let i = 0; i < srcParts.length - 1; i++) {
-        cur = cur[srcParts[i]];
-        if (!cur) break;
-      }
-      if (cur) delete cur[srcParts[srcParts.length - 1]];
+      try {
+        for (let i = 0; i < commands.length; i++) {
+          const cmd = commands[i];
+          appendLog({
+            type: "command",
+            text: cmd.raw,
+            cwd: currentCwd,
+          });
 
-      const dstParts = finalDest.split("/");
-      let cur2 = newTree;
-      for (let i = 0; i < dstParts.length; i++) {
-        const part = dstParts[i];
-        if (i === dstParts.length - 1) {
-          cur2[part] = {
-            _info: { ...sourceNode, path: finalDest, sha: null },
+          const ctx: TerminalContext = {
+            owner,
+            repo,
+            branch,
+            cwd: currentCwd,
+            workingTree,
+            getQueue: () => useEditStore.getState().queue,
+            addToQueue: (item) => useEditStore.getState().addToQueue(item),
+            removeFromQueue: (path) =>
+              useEditStore.getState().removeFromQueue(path),
+            clearQueue: () => useEditStore.getState().clearQueue(),
+            setEditingFile: (file) =>
+              useEditStore.getState().setEditingFile(file),
+            setCommitting: (v) => useEditStore.getState().setCommitting(v),
+            isCommitting: () => useEditStore.getState().isCommitting,
+            history,
+            log: appendLog,
           };
-        } else {
-          if (!cur2[part]) {
-            cur2[part] = {
-              _info: {
-                type: "tree",
-                path: dstParts.slice(0, i + 1).join("/"),
-              },
-            };
+
+          const outcome = await executeParsedCommand(ctx, cmd);
+
+          if (outcome.clearLogs) {
+            setLogs(INITIAL_LOGS);
+            succeeded++;
+            continue;
           }
-          cur2 = cur2[part];
+
+          if (outcome.nextCwd !== undefined) {
+            currentCwd = outcome.nextCwd;
+            setCwd(currentCwd);
+          }
+
+          if (outcome.treeMutated) {
+            anyTreeMutated = true;
+          }
+
+          if (outcome.refreshTree) {
+            shouldRefreshTree = true;
+          }
+
+          if (outcome.ok) {
+            succeeded++;
+          } else {
+            failed++;
+            // Respect `&&` short-circuiting on failure
+            if (cmd.operator === "&&") {
+              appendLog({
+                type: "warning",
+                text: "Stopped chain (&&) after previous error.",
+              });
+              break;
+            }
+          }
+
+          appendLog({ type: "info", text: "" });
         }
+
+        if (shouldRefreshTree) {
+          onRefreshTree?.();
+        } else if (anyTreeMutated) {
+          setTreeData(workingTree);
+        }
+
+        if (commands.length > 1) {
+          setBatchSummary({
+            total: commands.length,
+            succeeded,
+            failed,
+          });
+        }
+      } finally {
+        setLoading(false);
+        requestAnimationFrame(() => textareaRef.current?.focus());
       }
-      setTreeData(newTree);
-
-      addLog({
-        type: "success",
-        text: `✓ Moved ${cleanSource} → ${finalDest}`,
-      });
-      addLog({ type: "info", text: "  Added to commit queue." });
-    } catch (err: any) {
-      addLog({
-        type: "error",
-        text: `Failed: ${err.message || "unknown error"}`,
-      });
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const executeCommand = async (cmd: string) => {
-    const trimmed = cmd.trim();
-    addLog({ type: "command", text: trimmed });
-
-    if (!trimmed) {
-      addLog({ type: "info", text: "" });
-      return;
-    }
-
-    const parts = trimmed.split(/\s+/);
-    const name = parts[0].toLowerCase();
-    const args = parts.slice(1);
-
-    if (name === "mkdir") {
-      if (args.length !== 1) {
-        addLog({ type: "error", text: "Usage: mkdir <path>" });
-      } else {
-        executeMkdir(args[0]);
-      }
-    } else if (name === "mv") {
-      if (args.length !== 2) {
-        addLog({ type: "error", text: "Usage: mv <source> <destination>" });
-      } else {
-        await executeMv(args[0], args[1]);
-      }
-    } else {
-      addLog({ type: "error", text: `Unknown command: ${name}` });
-      addLog({ type: "info", text: "Available commands: mkdir, mv" });
-    }
-    addLog({ type: "info", text: "" });
-  };
+    },
+    [
+      loading,
+      treeData,
+      cwd,
+      owner,
+      repo,
+      branch,
+      history,
+      appendLog,
+      recordHistory,
+      setTreeData,
+      onRefreshTree,
+    ]
+  );
 
   const handleSubmit = async () => {
     if (loading || !input.trim()) return;
-    // Split by newline → trim → filter empty → execute sequentially
-    const commands = input
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-
+    const toRun = input;
     setInput("");
-    for (const cmd of commands) {
-      await executeCommand(cmd);
+    setHistoryCursor(-1);
+    await runScript(toRun, { record: true });
+  };
+
+  // Context-aware autocomplete suggestions
+  const acCtx = useMemo(() => getAutocompleteContext(input), [input]);
+
+  const suggestions = useMemo(() => {
+    if (!input.trim()) return [];
+
+    if (acCtx.isFirstToken) {
+      const q = acCtx.token.toLowerCase();
+      return AVAILABLE_COMMANDS.filter((c) => c.startsWith(q))
+        .slice(0, 10)
+        .map((c) => ({
+          label: c,
+          insertValue: `${c} `,
+          isFolder: false,
+          isCommand: true,
+        }));
     }
+
+    // Don't suggest paths for non-path commands
+    if (
+      ["help", "clear", "pwd", "status", "history", "reset", "commit"].includes(
+        acCtx.command
+      )
+    ) {
+      return [];
+    }
+
+    // Skip suggesting when typing a flag like `-r`
+    if (acCtx.token.startsWith("-")) return [];
+
+    const foldersOnly = acCtx.command === "cd" || acCtx.command === "tree";
+    return getPathSuggestions(
+      treeData || {},
+      cwd,
+      acCtx.token,
+      foldersOnly,
+      14
+    ).map((s) => ({
+      ...s,
+      isCommand: false,
+    }));
+  }, [input, acCtx, treeData, cwd]);
+
+  const applySuggestion = (insertValue: string, isFolder: boolean) => {
+    const trailing = isFolder ? "" : insertValue.endsWith(" ") ? "" : " ";
+    setInput(`${acCtx.prefixBeforeToken}${insertValue}${trailing}`);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleHistoryNav = (dir: "up" | "down") => {
+    if (history.length === 0 || loading) return;
+
+    if (dir === "up") {
+      if (historyCursor === -1) {
+        draftBeforeHistoryRef.current = input;
+        const nextIdx = history.length - 1;
+        setHistoryCursor(nextIdx);
+        setInput(history[nextIdx]);
+      } else if (historyCursor > 0) {
+        const nextIdx = historyCursor - 1;
+        setHistoryCursor(nextIdx);
+        setInput(history[nextIdx]);
+      }
+    } else {
+      if (historyCursor === -1) return;
+      if (historyCursor < history.length - 1) {
+        const nextIdx = historyCursor + 1;
+        setHistoryCursor(nextIdx);
+        setInput(history[nextIdx]);
+      } else {
+        setHistoryCursor(-1);
+        setInput(draftBeforeHistoryRef.current);
+      }
+    }
+
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Enter without Shift → submit (run all commands)
-    // Shift+Enter → newline
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       handleSubmit();
+      return;
     }
+
+    if (e.key === "Tab" && suggestions.length > 0) {
+      e.preventDefault();
+      const first = suggestions[0];
+      applySuggestion(first.insertValue, first.isFolder);
+      return;
+    }
+
+    // ArrowUp / ArrowDown history navigation on single-line input
+    if (!input.includes("\n")) {
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        handleHistoryNav("up");
+      } else if (e.key === "ArrowDown" && historyCursor !== -1) {
+        e.preventDefault();
+        handleHistoryNav("down");
+      }
+    }
+  };
+
+  const handleLogItemTap = (log: LogEntry) => {
+    if (loading || !log.action) return;
+
+    if (log.action.kind === "cd") {
+      const target = log.action.path;
+      runScript(`cd "${target}" && ls`, { record: false });
+      return;
+    }
+
+    if (log.action.kind === "insert") {
+      const token = log.action.text;
+      setInput((prev) => {
+        if (!prev.trim()) return token;
+        return prev.endsWith(" ") ? `${prev}${token}` : `${prev} ${token}`;
+      });
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+
+    if (log.action.kind === "edit") {
+      runScript(`edit "${log.action.path}"`, { record: false });
+    }
+  };
+
+  const handleQuickChip = (chip: (typeof QUICK_CHIPS)[number]) => {
+    if (loading) return;
+    if (chip.autoRun) {
+      runScript(chip.value, { record: false });
+      return;
+    }
+    setInput((prev) => `${prev}${chip.value}`);
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const handleClear = () => {
     setLogs(INITIAL_LOGS);
+    setBatchSummary(null);
   };
 
   const handleClose = () => {
     if (loading) return;
     onClose();
   };
+
+  const badgeStyles: Record<NonNullable<LogEntry["badgeColor"]>, string> = {
+    green: "bg-[#34C759]/20 text-[#34C759]",
+    orange: "bg-[#FF9500]/20 text-[#FF9500]",
+    red: "bg-[#FF453A]/20 text-[#FF453A]",
+    blue: "bg-[#0A84FF]/20 text-[#0A84FF]",
+    gray: "bg-white/10 text-[#8E8E93]",
+  };
+
+  const promptPath = cwd ? `/${cwd}` : "/";
 
   return (
     <AnimatePresence>
@@ -334,7 +461,7 @@ export default function TerminalModal({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.2 }}
           onClick={handleClose}
-          className="fixed inset-0 z-[10002] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-sm px-0 sm:px-4"
+          className="fixed inset-0 z-[9999] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-sm px-0 sm:px-4"
         >
           <motion.div
             initial={{ y: "100%", opacity: 0, scale: 0.98 }}
@@ -342,7 +469,7 @@ export default function TerminalModal({
             exit={{ y: "100%", opacity: 0, scale: 0.98 }}
             transition={{ type: "spring", damping: 30, stiffness: 320 }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-[600px] bg-[#F2F2F7] rounded-t-[20px] sm:rounded-[20px] overflow-hidden shadow-2xl flex flex-col h-[80vh] sm:h-auto sm:max-h-[80vh]"
+            className="w-full sm:max-w-[660px] bg-[#F2F2F7] rounded-t-[20px] sm:rounded-[20px] overflow-hidden shadow-2xl flex flex-col h-[86vh] sm:h-auto sm:max-h-[85vh]"
           >
             {/* Grabber */}
             <div className="sm:hidden flex justify-center pt-2 pb-1 shrink-0">
@@ -350,18 +477,47 @@ export default function TerminalModal({
             </div>
 
             {/* Header */}
-            <div className="flex items-center justify-between px-4 pt-3 pb-3 border-b border-[#C6C6C8]/40 shrink-0">
-              <h2 className="text-[16px] font-semibold text-black tracking-tight">
-                Terminal
-              </h2>
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between gap-2 px-4 pt-2.5 pb-2.5 border-b border-[#C6C6C8]/40 shrink-0">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-[16px] font-semibold text-black tracking-tight leading-tight">
+                  Terminal
+                </h2>
+                <p className="text-[11px] font-mono text-[#8E8E93] truncate mt-0.5">
+                  {branch}:{promptPath}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {queueLength > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClose}
+                    disabled={loading}
+                    className="h-7 px-2.5 flex items-center gap-1 rounded-full bg-[#007AFF]/12 text-[#007AFF] active:bg-[#007AFF]/20 text-[11px] font-semibold transition-colors disabled:opacity-40"
+                    title="View Commit Queue"
+                  >
+                    <Layers className="w-3 h-3" strokeWidth={2.5} />
+                    <span>Queue ({queueLength})</span>
+                  </button>
+                )}
                 <button
+                  type="button"
+                  onClick={() => runScript("help", { record: false })}
+                  disabled={loading}
+                  className="px-2 py-1 text-[12px] font-semibold text-[#8E8E93] active:opacity-50 transition-opacity disabled:opacity-40"
+                >
+                  Help
+                </button>
+                <button
+                  type="button"
                   onClick={handleClear}
-                  className="text-[12px] font-semibold text-[#007AFF] active:opacity-50 transition-opacity"
+                  disabled={loading}
+                  className="px-2 py-1 text-[12px] font-semibold text-[#007AFF] active:opacity-50 transition-opacity disabled:opacity-40"
                 >
                   Clear
                 </button>
                 <button
+                  type="button"
                   onClick={handleClose}
                   disabled={loading}
                   className="w-7 h-7 flex items-center justify-center rounded-full bg-black/5 text-[#8E8E93] active:bg-black/10 transition-colors disabled:opacity-40"
@@ -373,44 +529,237 @@ export default function TerminalModal({
             </div>
 
             {/* Output (dark terminal) */}
-            <div className="flex-1 overflow-y-auto px-4 py-3 custom-scrollbar bg-[#1C1C1E] min-h-0">
-              <div className="font-mono text-[12px] leading-relaxed">
-                {logs.map((log, i) => (
-                  <div
-                    key={i}
-                    className={
-                      log.type === "command"
-                        ? "text-[#F2F2F2]"
-                        : log.type === "success"
-                        ? "text-[#34C759]"
-                        : log.type === "error"
-                        ? "text-[#FF453A]"
-                        : "text-[#8E8E93]"
-                    }
-                  >
-                    {log.type === "command" ? (
-                      <>
+            <div className="flex-1 overflow-y-auto px-3.5 py-3 custom-scrollbar bg-[#1C1C1E] min-h-0">
+              <div className="font-mono text-[12px] leading-relaxed flex flex-col gap-0.5">
+                {logs.map((log, i) => {
+                  if (log.type === "command") {
+                    const cmdPath = log.cwd ? `/${log.cwd}` : "/";
+                    return (
+                      <div key={i} className="text-[#F2F2F7] break-all">
+                        <span className="text-[#0A84FF]">{cmdPath}</span>{" "}
                         <span className="text-[#34C759] font-bold">$</span>{" "}
+                        <span>{log.text}</span>
+                      </div>
+                    );
+                  }
+
+                  if (log.type === "code") {
+                    return (
+                      <pre
+                        key={i}
+                        className="my-1 p-2.5 rounded-xl bg-black/35 text-[#E5E5EA] text-[11.5px] leading-relaxed overflow-x-auto custom-scrollbar whitespace-pre"
+                      >
                         {log.text}
-                      </>
-                    ) : (
-                      log.text || "\u00A0"
-                    )}
-                  </div>
-                ))}
+                      </pre>
+                    );
+                  }
+
+                  if (log.type === "item") {
+                    return (
+                      <div
+                        key={i}
+                        className="flex items-center justify-between gap-2 py-0.5 px-1.5 -mx-1.5 rounded-lg hover:bg-white/[0.06] transition-colors"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleLogItemTap(log)}
+                          disabled={loading}
+                          className="flex items-center gap-2 min-w-0 flex-1 text-left active:opacity-60 disabled:opacity-50"
+                        >
+                          {log.isFolder !== undefined &&
+                            (log.isFolder ? (
+                              <Folder
+                                className="w-3.5 h-3.5 text-[#FF9500] shrink-0"
+                                strokeWidth={2.2}
+                              />
+                            ) : (
+                              <FileText
+                                className="w-3.5 h-3.5 text-[#8E8E93] shrink-0"
+                                strokeWidth={2.2}
+                              />
+                            ))}
+                          <span
+                            className={`truncate ${
+                              log.strikethrough
+                                ? "line-through text-[#FF453A]/80"
+                                : log.isFolder
+                                ? "text-[#FF9F0A] font-semibold"
+                                : "text-[#F2F2F7]"
+                            }`}
+                          >
+                            {log.text}
+                          </span>
+                          {log.badge && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold shrink-0 ${
+                                badgeStyles[log.badgeColor || "gray"]
+                              }`}
+                            >
+                              {log.badge}
+                            </span>
+                          )}
+                        </button>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {log.meta && (
+                            <span className="text-[10.5px] text-[#8E8E93]">
+                              {log.meta}
+                            </span>
+                          )}
+                          {log.editPath && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                runScript(`edit "${log.editPath}"`, {
+                                  record: false,
+                                })
+                              }
+                              disabled={loading}
+                              className="px-1.5 py-0.5 rounded bg-[#0A84FF]/20 text-[#0A84FF] active:bg-[#0A84FF]/35 text-[10px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                              title={`Edit ${log.editPath}`}
+                            >
+                              <Pencil className="w-2.5 h-2.5" strokeWidth={2.4} />
+                              Edit
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const textColor =
+                    log.type === "success"
+                      ? "text-[#34C759]"
+                      : log.type === "error"
+                      ? "text-[#FF453A]"
+                      : log.type === "warning"
+                      ? "text-[#FF9F0A]"
+                      : "text-[#8E8E93]";
+
+                  return (
+                    <div
+                      key={i}
+                      className={`${textColor} whitespace-pre-wrap break-words`}
+                    >
+                      {log.text || "\u00A0"}
+                    </div>
+                  );
+                })}
                 <div ref={logEndRef} />
               </div>
             </div>
 
-            {/* Input (light) — textarea for multiline paste support */}
-            <div className="flex items-start gap-2 px-3 py-2.5 border-t border-[#C6C6C8]/40 bg-[#F2F2F7] shrink-0">
-              <span className="text-[#34C759] font-mono text-[14px] font-bold shrink-0 pt-0.5">
+            {/* Batch Summary Bar */}
+            {batchSummary && (
+              <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-[#2C2C2E] border-t border-white/10 text-[11px] font-mono shrink-0">
+                <span className="text-[#E5E5EA] truncate">
+                  Batch: <span className="text-[#34C759]">{batchSummary.succeeded} ok</span>
+                  {batchSummary.failed > 0 && (
+                    <>
+                      {" · "}
+                      <span className="text-[#FF453A]">
+                        {batchSummary.failed} failed
+                      </span>
+                    </>
+                  )}
+                  {" · "}
+                  <span className="text-[#8E8E93]">{queueLength} queued</span>
+                </span>
+                {queueLength > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClose}
+                    className="text-[#0A84FF] font-semibold shrink-0 active:opacity-60"
+                  >
+                    Go to Commit →
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Autocomplete Bar OR Quick Command Strip */}
+            <div className="px-3 py-1.5 border-t border-[#C6C6C8]/40 bg-[#E5E5EA]/70 overflow-x-auto no-scrollbar shrink-0">
+              {suggestions.length > 0 ? (
+                <div className="flex items-center gap-1.5 w-max">
+                  {suggestions.map((s) => (
+                    <button
+                      key={`${s.isCommand ? "cmd" : "path"}:${s.insertValue}`}
+                      type="button"
+                      onClick={() => applySuggestion(s.insertValue, s.isFolder)}
+                      className={`px-2.5 py-1 rounded-full text-[11.5px] font-mono font-medium transition-colors shrink-0 inline-flex items-center gap-1 ${
+                        s.isCommand
+                          ? "bg-[#007AFF]/12 text-[#007AFF] active:bg-[#007AFF]/25"
+                          : s.isFolder
+                          ? "bg-white text-[#FF9500] border border-[#FF9500]/30 active:bg-[#FF9500]/10"
+                          : "bg-white text-black border border-[#C6C6C8]/60 active:bg-[#E5E5EA]"
+                      }`}
+                    >
+                      {!s.isCommand &&
+                        (s.isFolder ? (
+                          <Folder className="w-3 h-3 shrink-0" strokeWidth={2.3} />
+                        ) : (
+                          <FileText
+                            className="w-3 h-3 text-[#8E8E93] shrink-0"
+                            strokeWidth={2.3}
+                          />
+                        ))}
+                      <span>{s.label}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 w-max">
+                  {QUICK_CHIPS.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => handleQuickChip(chip)}
+                      disabled={loading}
+                      className="px-2.5 py-1 rounded-full bg-white text-black/80 border border-[#C6C6C8]/60 active:bg-[#007AFF] active:text-white active:border-[#007AFF] text-[11.5px] font-mono font-semibold transition-colors shrink-0 disabled:opacity-40"
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Input Row */}
+            <div className="flex items-end gap-1.5 px-3 py-2.5 border-t border-[#C6C6C8]/40 bg-[#F2F2F7] pb-safe shrink-0">
+              <div className="flex items-center gap-0.5 shrink-0 pb-1">
+                <button
+                  type="button"
+                  onClick={() => handleHistoryNav("up")}
+                  disabled={loading || history.length === 0}
+                  className="w-6 h-6 flex items-center justify-center rounded-md bg-black/[0.06] text-black/70 active:bg-black/15 disabled:opacity-30 transition-colors"
+                  aria-label="Previous command"
+                  title="Previous command"
+                >
+                  <ArrowUp className="w-3.5 h-3.5" strokeWidth={2.5} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleHistoryNav("down")}
+                  disabled={loading || historyCursor === -1}
+                  className="w-6 h-6 flex items-center justify-center rounded-md bg-black/[0.06] text-black/70 active:bg-black/15 disabled:opacity-30 transition-colors"
+                  aria-label="Next command"
+                  title="Next command"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" strokeWidth={2.5} />
+                </button>
+              </div>
+
+              <span className="text-[#34C759] font-mono text-[14px] font-bold shrink-0 pb-1.5">
                 $
               </span>
+
               <textarea
                 ref={textareaRef}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  if (historyCursor !== -1) setHistoryCursor(-1);
+                }}
                 onKeyDown={handleKeyDown}
                 disabled={loading}
                 rows={1}
@@ -420,17 +769,16 @@ export default function TerminalModal({
                 spellCheck={false}
                 enterKeyHint="send"
                 placeholder={
-                  loading
-                    ? "Processing…"
-                    : "mkdir public/screenshots"
+                  loading ? "Running…" : "ls, mv src/*.ts lib/, touch app.ts"
                 }
-                className="flex-1 bg-transparent font-mono text-[14px] text-black outline-none placeholder:text-[#8E8E93] disabled:opacity-50 min-w-0 resize-none leading-relaxed max-h-[120px] overflow-y-auto custom-scrollbar"
+                className="flex-1 bg-transparent font-mono text-[14px] text-black outline-none placeholder:text-[#8E8E93] disabled:opacity-50 min-w-0 resize-none leading-relaxed max-h-[120px] overflow-y-auto custom-scrollbar py-1"
               />
+
               <button
                 type="button"
                 onClick={handleSubmit}
                 disabled={loading || !input.trim()}
-                className="w-8 h-8 flex items-center justify-center rounded-full bg-[#007AFF] active:bg-[#0062CC] text-white transition-colors disabled:opacity-30 shrink-0"
+                className="w-8 h-8 flex items-center justify-center rounded-full bg-[#007AFF] active:bg-[#0062CC] text-white transition-colors disabled:opacity-30 shrink-0 mb-0.5"
                 aria-label="Run command"
               >
                 <CornerDownLeft className="w-4 h-4" strokeWidth={2.5} />
